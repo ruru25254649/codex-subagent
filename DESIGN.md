@@ -185,6 +185,15 @@ the agent called `mcp_codex-subagent_codex_codex_start`, ended its turn, was wok
 background call's completion and reported the subagent's answer; the job was bound to that
 conversation.
 
-Not verified: a second Codex home (only one exists on the development machine; the fake server
-covers selection and the `codexHome` check), Claude Code's `UserPromptSubmit` delivery, and the
-agy `PreInvocation` delivery path against real agy.
+A second Codex home with real Codex: with an empty `~/.codex-ABC` (in a scratch `HOME`),
+`--home ABC` started Codex there. Codex created its state in that directory, used that home's
+default model, and the turn failed with 401 because the home is not logged in; the failure was
+pushed to the parent. A logged-in second home was not available.
+
+Claude Code `UserPromptSubmit`: a job was started for a session ID and left to finish; the first
+prompt of a session with that ID got the final answer as `hook_additional_context` in its
+transcript. The model's reply to it was not observed (the account's usage limit ended the run).
+
+Not verified: the agy `PreInvocation` delivery path against real agy, and delivery to an agy or
+Claude Code agent sitting idle in the interactive TUI of an installed plugin (the interactive
+Claude Code check above used `--plugin-dir`; the agy checks used `-p` and stream input).
