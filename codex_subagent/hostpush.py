@@ -6,8 +6,10 @@ is for the hosts' own subagents:
 - while the parent works, a hook adds what was pushed at its next step;
 - when the parent ends its turn with a subagent still working, the `Stop` hook
   stays behind as the listener. Claude Code runs it in the background
-  (`asyncRewake`) and wakes the agent when it exits with status 2; agy has no
-  such hook, so its `Stop` hook holds the turn open and continues it.
+  (`asyncRewake`) and wakes the agent when it exits with status 2. agy has no
+  such hook: there the background tool call that started or messaged the
+  subagent brings back its report, and the `Stop` hook holds the turn open
+  only for a working subagent that no call is waiting on.
 
 Every pushed event is claimed once from the job store, so two channels never
 both deliver it. A hook must never break the host: any failure gives the

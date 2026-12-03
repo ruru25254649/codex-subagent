@@ -180,7 +180,11 @@ Installed through Claude Code's plugin manager (local marketplace, user scope) a
 `--plugin-dir`: a headless session started a subagent, ended its turn, and returned the
 subagent's answer.
 
-Not verified: installation of the agy plugin through `agy plugin install` (the checks above
-loaded the same files from a workspace `.agents/` directory), a second Codex home (only one exists on the development machine; the fake server
+Installed with `agy plugin install` and run in a new directory with no workspace configuration:
+the agent called `mcp_codex-subagent_codex_codex_start`, ended its turn, was woken by the
+background call's completion and reported the subagent's answer; the job was bound to that
+conversation.
+
+Not verified: a second Codex home (only one exists on the development machine; the fake server
 covers selection and the `codexHome` check), Claude Code's `UserPromptSubmit` delivery, and the
 agy `PreInvocation` delivery path against real agy.
