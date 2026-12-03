@@ -191,9 +191,16 @@ default model, and the turn failed with 401 because the home is not logged in; t
 pushed to the parent. A logged-in second home was not available.
 
 Claude Code `UserPromptSubmit`: a job was started for a session ID and left to finish; the first
-prompt of a session with that ID got the final answer as `hook_additional_context` in its
-transcript. The model's reply to it was not observed (the account's usage limit ended the run).
+prompt of a session with that ID got the final answer as the hook's additional context, and the
+model quoted it and named the hook.
 
-Not verified: the agy `PreInvocation` delivery path against real agy, and delivery to an agy or
-Claude Code agent sitting idle in the interactive TUI of an installed plugin (the interactive
-Claude Code check above used `--plugin-dir`; the agy checks used `-p` and stream input).
+agy `PreInvocation`: a job was started for an existing conversation and finished while no agy
+process was running; `agy --conversation` on it answered with the subagent's final answer and
+named the `PreInvocation` system message as its source.
+
+agy interactive TUI (installed plugin, driven through a pseudo-terminal, one prompt typed): the
+agent started a subagent and replied; the prompt returned with "1 task(s)" in the status line;
+when the subagent finished, the agent replied again with its answer without any input.
+
+Not verified: a logged-in second Codex home, and the interactive Claude Code TUI with the
+*installed* plugin (that check used `--plugin-dir`; the installed plugin was checked headless).
