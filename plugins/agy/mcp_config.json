@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "codex-subagent",
+      "args": [
+        "mcp",
+        "--listen"
+      ],
+      "timeoutSeconds": 86400,
+      "tools": {
+        "codex_start": {
+          "eager": true,
+          "background": "always"
+        },
+        "codex_send": {
+          "eager": true,
+          "background": "always"
+        },
+        "codex_wait": {
+          "eager": true,
+          "background": "always"
+        }
+      }
+    }
+  }
+}

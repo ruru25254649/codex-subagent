@@ -1,0 +1,186 @@
+# codex-subagent design
+
+## Goal
+
+A coding agent (the parent: Claude Code or Antigravity `agy`) delegates work to Codex and stays
+in control of it. Per subagent the parent chooses the Codex home, the model, a memory-framework
+task and the auto-compact threshold. The subagent can speak to the parent without being asked.
+
+## Prior art
+
+Projects studied before writing any code, and what was taken from or avoided in each.
+
+| Project | Mechanism | Taken | Avoided |
+|---|---|---|---|
+| `openai/codex-plugin-cc` | `codex app-server` behind a detached per-workspace broker; slash commands, a rescue subagent, job records with status/result/cancel | job records as files; a single CLI behind thin host glue | the shared broker: orphaned brokers, a `SessionEnd` hook killing a broker other sessions use, jobs stuck "running"; hard-coded sandbox and model lists; answering every server request with `-32601`; blocking a host tool call for the whole turn |
+| `agentclientprotocol/codex-acp` | app-server client with pinned generated types and a crash supervisor; passes `developerInstructions` | instructions go through `developerInstructions`; an app-server death is a reported job failure | |
+| `umum-ai/claude-codex-bridge` | async MCP tools (`start/message/stop/resume/answer/status/events`); a bounded event journal with sequence numbers; pushes through `notifications/claude/channel` | the async tool set; the numbered journal | a push channel only one host implements, and only with a preview flag |
+| `poliucode/antigravity-codex-mcp` | persistent app-server; `run_task/start_task/task_status/cancel_task` for agy | start/status/cancel as separate calls | polling as the only way to hear back |
+| `SeemSeam/claude_codex_bridge` | a `CODEX_HOME` per agent, made by copying auth files | | copying credentials: the copies' tokens diverge on refresh |
+| `codex exec` wrappers (tuannvm, PAL clink, skill-codex) | one process per request | | stderr scraping, `resume --last`, no steering, no usage data |
+| `codex mcp-server` (removed upstream; absent in 0.170.0) | tools `codex{prompt, model, profile, cwd, approval-policy, sandbox, config, base-instructions, developer-instructions}` and `codex-reply{threadId, prompt}` | the parameter set of `start` and the start/reply split | |
+
+None of them selects a Codex home per call, injects a rendered memory profile, exposes the
+compaction threshold, reports context usage, or lets the subagent initiate.
+
+## Decisions
+
+**One job, one worker, one app-server.** `start` spawns a detached worker that owns a
+`codex app-server --listen stdio://` process for one thread. The worker exits after the job
+has been idle for its linger time; the thread stays in the Codex home and the next `send`
+starts a worker that calls `thread/resume`. There is no broker to orphan, share or clean up,
+and a host session ending needs no hook. The cost is one Codex process per active job.
+
+**Everything is a file.** A job is a directory: `job.json` (spec, status, thread, usage),
+`events.jsonl` (numbered journal), `commands/` (requests for the worker), `turns/<n>.md`
+(final answers), `worker.lock` (held with `flock` while the worker lives). Callers never hold
+a connection, so a caller, a hook and a worker can each be restarted independently. A status
+that names a worker which no longer holds its lock is reported as `lost`.
+
+**The home is selected, never copied.** `ABC` or `codex-ABC` resolves to `~/.codex-ABC`; the
+worker sets `CODEX_HOME` and checks the `codexHome` the server reports in `initialize`. Login,
+config, and thread history are the home's own.
+
+**Nothing is forced.** `sandbox`, `approvalPolicy` and `model` are sent only when the caller
+gave them; otherwise the home's configuration applies. A model is checked against `model/list`
+of that home rather than against a built-in list. The auto-compact threshold and reasoning
+effort travel in `thread/start`'s `config` map (`model_auto_compact_token_limit`,
+`model_reasoning_effort`).
+
+**Memory is rendered by memory-framework itself.** The worker runs a short bridge inside the
+framework checkout: its Codex adapter runs annotation preflight for the task (with the selected
+home), `render_task_view` renders it, and the bridge returns the text and the loader
+environment. `developerInstructions` replaces the home's `developer_instructions`, so the
+worker reads that value with `config/read` and composes: home instructions, memory view,
+caller's instructions, subagent note. Codex keeps developer instructions across its own
+compactions, so no re-injection is needed on this side.
+
+**Server requests get real answers.** Approval requests are declined with the protocol's
+`decline` (the turn continues), or pushed to the parent and answered through `answer` when the
+job was started with `approvals=ask`; an unanswered request is declined after a timeout.
+
+## Pushes
+
+The Codex end is a dynamic tool. `thread/start` carries `dynamicTools: [notify_parent]`
+(experimental API); when the model calls it the server sends an `item/tool/call` request, the
+worker journals a `notify` event and answers the call, and the turn goes on. Turn completion,
+failures and approval requests are journaled as pushes too.
+
+The parent end follows the hosts' own subagent design. In Claude Code (`Agent`,
+`SendMessage`), in Codex (`multi_agent_v2`: `spawn_agent`, `send_message`, `followup_task`)
+and in agy (`invoke_subagent`, `send_message`), spawning returns at once, the child's
+messages and final answer are put into the parent's context by the runtime, and the name is
+the address. Codex's first generation (`spawn_agent`, `send_input`, `wait`) made the parent
+collect results with a wait call and was replaced; its second generation keeps `wait_agent`
+only as an optional way to block and tells the model to use it sparingly.
+
+So the parent agent is given nothing to remember. The first version of this project told it,
+through the skill, to leave a `wait` running in the background; whether a push arrived then
+depended on the model following that instruction. Now delivery belongs to the plugin's hooks.
+A pushed event is claimed under a lock, exactly once, by the first of:
+
+1. a hook at the parent's next lifecycle point while it works: after a tool call or on prompt
+   submission (Claude Code), before a model call (agy);
+2. the `Stop` hook when the parent ends its turn while a job is working. It becomes the
+   listener for that parent:
+   - Claude Code runs it with `asyncRewake`: the hook process stays in the background after the
+     turn has ended and exits with status 2 and the push on stderr, which wakes the agent. One
+     listener per parent (a lock); it leaves without claiming anything when the host that would
+     read its output is gone. In `claude -p`, where there is no later turn to wake, Claude Code
+     runs the same hook synchronously, so the run does not end before the subagent reports.
+   - agy has no background hook. There the listener is the tool call itself: the plugin's MCP
+     config marks `codex_start` and `codex_send` as `background: always` and starts the server
+     with `--listen`, so each of those calls completes when the subagent next reports, and agy
+     wakes the agent with the result, as it does for any background task. The `Stop` hook lets
+     the turn end whenever such a call is attached to every working job; only for a working
+     job that nothing is waiting on does it hold the turn and continue it with the push.
+3. an explicit `wait` / `codex_wait`, for scripts and hosts without the hooks.
+
+A parent is identified by what its host exposes: `CLAUDE_CODE_SESSION_ID` and
+`ANTIGRAVITY_CONVERSATION_ID` in commands, `session_id` and `conversationId` in hooks. An MCP
+server serves a whole agy process and cannot tell which conversation called, so it starts jobs
+under a placeholder parent and the agy `PostToolUse` hook rebinds the job: by the job ID in
+the call's result, or, when the result is only "moved to the background", by the `name` in the
+call's arguments.
+
+### Why agy uses MCP and Claude Code the CLI
+
+Measured on agy 1.5.23, each of these rules out a CLI-only agy plugin:
+
+- A process left behind by a `run_command` call is killed when the command returns, even after
+  `setsid`. A worker has to be a child of something that lives as long as the session: the MCP
+  server.
+- `run_command` goes to the background only if the model passes `WaitMsBeforeAsync`; in one run
+  it did (500 ms), in the next it blocked for 95 s. Background execution of an MCP tool is set
+  by the plugin's config.
+- agy gives shell commands an `agentapi send-message <conversation> <text>` helper, and a message
+  sent to the command's own conversation did arrive as a system message. But the address and
+  token it needs exist only in a shell command's environment, not in a hook's or an MCP
+  server's, so the worker cannot use it.
+- `agy acp` can resume a conversation by ID from another process and run a turn in it (it
+  answered from the conversation's context). That is a second driver beside the TUI the user is
+  looking at, so it is not used for delivery.
+
+In Claude Code a worker started from a Bash command survives it, the session ID is in the
+command's environment, and the `Stop` hook can wake the agent, so the CLI with a skill is the
+whole binding and no tool schemas are loaded.
+
+Hooks are written to be harmless: the shell shims do one directory test when the machine has
+no jobs, print the host's neutral answer when the CLI is missing or fails, and the agy plugin
+registers no `PreToolUse` hook, because agy treats a failed one as a denial.
+
+## Protocol facts relied on (codex-cli 0.170.0)
+
+- Newline-delimited JSON-RPC on stdio; `initialize` needs `capabilities.experimentalApi` for
+  `dynamicTools`; `optOutNotificationMethods` silences delta streams.
+- `turn/start` starts a turn; `turn/steer {expectedTurnId}` adds input to the running one;
+  `turn/interrupt` ends it with status `interrupted`.
+- `item/completed` carries `agentMessage` items with `phase` `commentary` or `final_answer`;
+  `thread/tokenUsage/updated` carries totals, the last request's size and `modelContextWindow`.
+- Dynamic tools registered at `thread/start` are still callable after `thread/resume`, which
+  has no `dynamicTools` parameter.
+
+## Verified against real clients
+
+Codex 0.170.0, default home, model `gpt-6.2-astra` at low effort:
+
+- start; a `notify_parent` push received by `wait` while the turn was still running; the
+  turn-completion push with context usage; a follow-up answered in the same thread;
+- a memory task: the subagent answered from eager records of a scratch bank without running a
+  command;
+- `stop`, then `send`: the thread resumed and `notify_parent` worked after the resume;
+- `--compact-limit 17000`: a `compacted` event after the first large tool output, and the task
+  completed afterwards.
+
+agy 1.5.23 as parent, with the plugin's hooks and MCP entry loaded from a workspace `.agents/`
+directory, the agent told to start a subagent and end its turn without waiting:
+
+- the turn ended at once (the `Stop` hook answered in under a second); the subagent's
+  `notify_parent` question completed the background `codex_start` call and agy woke the agent;
+  the agent answered with `codex_send`, which steered the running turn, and that call's
+  completion woke it again with the final answer, which contained the steered instruction;
+- the `PostToolUse` hook bound the job to the calling conversation;
+- in an earlier build without background start: the `Stop` hook held the turn and continued it
+  with the final answer (still the path for a job nothing is waiting on).
+
+Claude Code 2.1.335 as parent, plugin loaded with `--plugin-dir`, the agent told to start a
+subagent and end its turn without waiting:
+
+- interactive session: the turn ended; when the subagent finished, the background `Stop` hook
+  woke the agent ("Stop hook feedback") and it reported the answer;
+- `claude -p`: the run stayed open until the subagent finished and returned its answer;
+- earlier, with the agent working: the `PostToolUse` hook put a `notify_parent` push and the
+  final answer into its context after an unrelated tool call; and `send` from a parent steered
+  a running turn after a `notify_parent` question.
+
+`--approvals ask` with real Codex (`--approval-policy untrusted`): the command approval was
+pushed to the parent, `answer ... accept` let the command run, and the turn finished.
+
+Installed through Claude Code's plugin manager (local marketplace, user scope) and run without
+`--plugin-dir`: a headless session started a subagent, ended its turn, and returned the
+subagent's answer.
+
+Not verified: installation of the agy plugin through `agy plugin install` (the checks above
+loaded the same files from a workspace `.agents/` directory), a second Codex home (only one exists on the development machine; the fake server
+covers selection and the `codexHome` check), Claude Code's `UserPromptSubmit` delivery, and the
+agy `PreInvocation` delivery path against real agy.

@@ -1,0 +1,13 @@
+{
+  "name": "codex-subagent",
+  "owner": {
+    "name": "codex-subagent"
+  },
+  "plugins": [
+    {
+      "name": "codex-subagent",
+      "source": "./plugins/claude-code",
+      "description": "Delegate work to OpenAI Codex running as a background subagent, choosing its Codex home (account), model, memory task and auto-compact limit, and hear what it pushes back."
+    }
+  ]
+}
