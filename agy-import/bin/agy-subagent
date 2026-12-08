@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Run Antigravity (agy) as a subagent of another coding agent."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from agy_subagent.cli import main  # noqa: E402
+
+raise SystemExit(main())

@@ -1,0 +1,246 @@
+# agy-subagent
+
+Run Antigravity (`agy`) as a subagent of another coding agent (Claude Code, Codex), give each
+subagent the workspace memory its task needs, and let it push messages to its parent while it
+works.
+
+Per subagent the parent chooses:
+
+- its **memory**: `inherit` (the parent's own profile), `none`, or any profile of the
+  workspace's [memory-framework](https://github.com/platelett/memory-framework) v4 store. There
+  is no default: the parent decides;
+- the agy **model** and its **effort** (each model has its own set of thinking levels, some
+  none), and agy's execution **mode** (`auto` unless chosen).
+
+Underneath, every subagent is one session of its own `agy acp` process (Agent Client Protocol).
+Python 3.11+, standard library only.
+
+## Install
+
+```bash
+ln -s "$PWD/bin/agy-subagent" ~/.local/bin/agy-subagent   # the CLI must be on PATH
+```
+
+Then the plugin for your host:
+
+```bash
+# Claude Code
+claude plugin marketplace add /path/to/agy-subagent
+claude plugin install agy-subagent@agy-subagent
+
+# Codex
+codex plugin marketplace add /path/to/agy-subagent
+codex plugin add agy-subagent@agy-subagent
+# then trust the plugin's three hooks in Codex (/hooks): they deliver the pushes
+```
+
+The plugin contains no code of its own: a skill that teaches the agent the interface, hooks that
+deliver pushes, and (Codex) the MCP server entry. It calls the `agy-subagent` on PATH.
+
+On Codex, mind three things the plugin's MCP entry settles:
+
+- `default_tools_approval_mode = "approve"`: Codex runs the `agy_*` tools without asking. Without
+  it, a Codex with `approval_policy = "never"` refuses every call ("MCP tool call requires
+  approval"). What the subagent itself may do is decided by agy's own permission settings.
+- `env_vars`: Codex gives an MCP server only a few variables (`HOME`, `PATH`, ...). The entry
+  passes the memory variables (`MEM_PROFILE`, `MEM_WORKSPACE`, `MEM_MODE`, `MEM_STATE_DIR`, a
+  frozen policy), the `AGY_SUBAGENT_*` ones, `XDG_STATE_HOME` and proxy settings, so `inherit`
+  sees the parent's memory and the server uses the hooks' state directory.
+- Codex trusts plugin hooks by content: after updating the plugin, trust its hooks again.
+
+To update an installed plugin: `claude plugin marketplace update agy-subagent` then
+`claude plugin update agy-subagent@agy-subagent`; `codex plugin add agy-subagent@agy-subagent`
+then trust the hooks again. The CLI and MCP server are the checkout on PATH and need nothing.
+
+For memory, also:
+
+```bash
+# memory-framework v4: `mem` on PATH, and its agy plugin, which injects the memory
+agy plugin install /path/to/memory-framework/plugins/agy-mem
+```
+
+## The interface
+
+One set of operations, exposed twice: as CLI commands (used by the Claude Code plugin) and as
+MCP tools (`agy-subagent mcp`, used by the Codex plugin).
+
+| Operation | CLI | MCP tool | What it does |
+|---|---|---|---|
+| start | `start --name N --memory M PROMPT [options]` | `agy_start` | Start a subagent; returns at once. Its reports reach the parent by themselves |
+| send | `send JOB PROMPT [--queue] [--model M] [--effort E]` | `agy_send` | Join the running turn, or start the next turn of the same agy conversation (switching model or effort from then on) |
+| wait | `wait [JOB] [--timeout S]` | `agy_wait` | Optional: block until the next push, or until no job is working |
+| inbox | `inbox [JOB] [--peek]` | | Unread pushes, without waiting |
+| status / list | `status JOB`, `list [--all]` | `agy_status` | State, model, memory, context usage, unread pushes |
+| result | `result JOB [--turn N]` | `agy_result` | Full final answer of a turn |
+| events | `events JOB [--after N]` | `agy_events` | The job's journal: messages, tool calls, plans, memory |
+| cancel / stop | `cancel JOB`, `stop JOB` | `agy_cancel`, `agy_stop` | Interrupt the turn / end the agy process (the conversation stays resumable) |
+| answer | `answer JOB REQUEST DECISION` | `agy_answer` | Answer a permission request (`--approvals ask`) |
+| compact | `compact JOB` | | Compact an idle job's context now (`/compact`) |
+| discovery | `models`, `memory-profiles` | `agy_models`, `agy_memory_profiles` | What can be selected |
+
+`start` options (the MCP tool has the same names with underscores):
+
+| Option | Meaning | When omitted |
+|---|---|---|
+| `--memory M` | `inherit`, `none` or a profile id | required |
+| `--memory-workspace DIR`, `--memory-mode mainline\|readonly` | which store; memory mode | yours (`inherit`), else found from `--cwd`; yours, else `mainline` |
+| `--model M`, `--effort E` | an agy model (`gemini-4-neon`, or `gemini-4-neon-high` with the effort) and one of *that model's* efforts (`low`, `medium`, `high`, `xhigh`, `max`; `models` lists each model's set), checked against what agy offers the session | agy's default model and that model's default effort |
+| `--mode auto\|plan\|accept-edits\|default` | agy's execution mode: `auto` approves edits and safe commands and asks before irreversible actions | `auto` |
+| `--approvals decline\|ask` | what to do when agy asks for permission | `decline`; `ask` pushes the request to the parent |
+| `--cwd`, `--name`, `--instructions` | working directory, label, extra instructions (appended to agy's system prompt) | |
+| `--linger S`, `--turn-timeout S` | how long an idle job keeps its agy process (about 250 MB); interrupt a long turn | 300 s (resuming takes about 2 s); no limit |
+
+```console
+$ agy-subagent start --name reviewer --memory code-review --model gemini-4-neon-high \
+    "Review the diff of the current branch for correctness bugs."
+ag-1a2b3c4d "reviewer": running - model gemini-4-neon (high), mode auto, memory code-review, turns 0
+```
+
+Later, in the parent's context, without the parent having asked:
+
+```text
+Updates from agy subagents you started (delivered once, by agy-subagent):
+- agy subagent ag-1a2b3c4d "reviewer" asks: the diff also touches generated code; review it too?
+Still working: ag-1a2b3c4d.
+```
+
+```console
+$ agy-subagent send reviewer "No, skip generated files."
+```
+
+## Memory
+
+The parent picks each subagent's memory; nothing is inherited unless it asks for `inherit`.
+`memory-profiles` lists the choices with their titles, so the parent can match a profile to the
+task (a reviewer gets the review profile, a deployer the ops profile) rather than hand down its
+own.
+
+The memory reaches agy the way `magy` delivers it, with no text added to the system prompt:
+
+1. `mem prepare --client agy --profile P` creates a memory session for the job (in the job's
+   memory mode; a frozen policy in the environment still applies);
+2. agy is started with that session's environment (`MEM_*`, `MEM_AGY_HOOKS=1`);
+3. memory-framework's `mem-v4` agy plugin, a `PreInvocation` hook, injects the profile on the
+   first model call, a compact delta after another session publishes, and the profile again
+   after a compaction.
+
+The parent's own memory session (`MEM_SESSION_ID`, `MEM_PROFILE`, ... exported by `mclaude`,
+`mcodex` or `magy`) never leaks into the subagent. `inherit` reads it only to choose the same
+profile, workspace and mode, then prepares a session of the subagent's own. A resumed
+conversation keeps the profile it was bound to, as `magy --resume` does.
+
+A job whose memory cannot be prepared fails before agy starts (unknown profile, no `mem`, the
+`mem-v4` agy plugin missing or disabled). After the first turn the worker checks agy's
+transcript for the injected profile and pushes a warning if it is missing.
+
+## The subagent reports; the parent does not listen
+
+A subagent *pushes* these events to its parent:
+
+- the final answer of each turn, with context usage;
+- a call of its `notify_parent` tool: a question that blocks it, a finding, progress;
+- a permission request (jobs started with `--approvals ask`);
+- a failure of the job, and a memory warning.
+
+`notify_parent` is the one tool of a small MCP server agy-subagent gives each agy session
+(`session/new` `mcpServers`); the server writes the push straight into the job's journal. The
+subagent is told, in an addition to agy's system prompt, that it works for another agent and
+when to use the tool. A question does not end its turn: the parent answers with `send`, which
+agy folds into the running turn.
+
+Delivery is the plugin's job, not the parent agent's. The parent starts a subagent and goes on
+working or ends its turn; it is never asked to wait, poll, or leave a listener running.
+
+| Parent is... | Claude Code | Codex |
+|---|---|---|
+| working | `PostToolUse` hook adds the push to its context after the next tool call | the same |
+| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) |
+| typing a new prompt | `UserPromptSubmit` hook | the same |
+
+Each push is delivered exactly once, by whichever path gets there first. `wait` (`agy_wait`)
+still exists for scripts and for hosts without the plugin.
+
+Jobs know their parent: the CLI reads `CLAUDE_CODE_SESSION_ID` from Claude Code (or
+`--parent`); the Codex `PostToolUse` hook binds a job started through MCP to the calling
+session. A job is addressed by its ID or by the `--name` it was given.
+
+## How a job runs
+
+- `start` checks the request (memory included), creates a job directory, queues the prompt and
+  spawns a detached worker.
+- The worker prepares the memory, starts `agy acp`, opens a session (`session/new` with the
+  `notify_parent` server and the subagent note), sets model, effort and mode as session config
+  options, and sends the prompt. A model or effort agy does not offer fails the start; on `send`
+  it is refused before it is queued, or (another model's efforts) pushed back as a refused
+  message while the job stays usable.
+- A message sent while a turn runs is another `session/prompt`; agy merges it into the turn, so
+  the turn ends when no prompt is in flight. The turn's final answer is the subagent's last
+  message after its last tool call.
+- Every event goes to `events.jsonl` with a sequence number. Callers read files; no request
+  depends on a long-lived connection.
+- After `--linger` seconds without a turn the worker exits. The conversation remains in agy;
+  the next `send` starts a worker that resumes it (`session/resume`).
+
+State lives in `$AGY_SUBAGENT_STATE` (default `~/.local/state/agy-subagent`).
+`AGY_SUBAGENT_AGY_BIN` selects the agy executable and `AGY_SUBAGENT_MEM_BIN` the `mem` CLI
+(default: on PATH; shell aliases do not apply).
+
+## Limits
+
+- agy runs with your agy settings (permissions, trusted workspaces, plugins). agy-subagent
+  answers a permission request only by declining it or by asking the parent; it never turns
+  checks off.
+- On Codex, a parent that ends its turn while a subagent works keeps its turn open until the
+  subagent reports ("Waiting for agy subagents to report"). Interrupting the turn in Codex ends
+  that wait; updates then arrive with the next prompt or tool call.
+- A push started by a Claude Code *subagent* is delivered to that session's main agent: the
+  session ID is all a hook or command can see.
+- Built against agy 1.5.25 (ACP protocol 1), Claude Code 2.1.337 and codex-cli 0.174.
+
+## Verified
+
+Against real agy 1.5.25 (`gemini-4-neon`, thinking `low`):
+
+- a job pushed its `notify_parent` message before its turn ended, then its final answer;
+- a message sent during a running turn (a 25-second shell command) joined that turn, and the
+  turn's answer followed it;
+- after the linger time the worker left; `send` resumed the conversation (`session/resume`) and
+  the subagent still knew its first answer;
+- three jobs started at once in a memory-framework v4 store with `code-review`, `op-dev` and
+  `none` each answered with exactly the facts its profile preloads (and `none` with none);
+  `memory_injected` was recorded for the two with memory.
+
+Codex 0.174 as parent (plugin installed from the local marketplace, hooks trusted, `codex exec`,
+`approval_policy = "never"`), told to start subagents and end its turn without waiting:
+
+- the `Stop` hook held the turn, then continued it with the subagent's answer, which Codex
+  repeated; with two subagents it was continued once per answer;
+- `memory: "inherit"` from a Codex started with `MEM_PROFILE=op-dev` gave the subagent `op-dev`;
+  the sibling with `code-review` got that profile;
+- without `default_tools_approval_mode` the call was refused, and without `env_vars` the server
+  saw no `MEM_*` variable: both settings are in the plugin.
+
+Claude Code 2.1.337 as parent (`claude -p`, Haiku, `--plugin-dir`): asked to give the subagent
+the profile that fits a code-review question, it chose `code-review`, ended its turn, and the
+`Stop` hook brought back the subagent's answer.
+
+Installed for real (`mem` and the `mem-v4` agy plugin, the CLI on PATH, both host plugins, Codex
+hooks trusted by the user):
+
+- `start --memory code-review` with no test switches: the global `mem-v4` plugin injected the
+  profile;
+- `codex exec` with the user's own Codex config started a subagent, ended its turn, and was
+  continued with the answer;
+- nested, codex-subagent -> Codex -> agy-subagent -> agy: the Codex subagent started an agy
+  subagent with `code-review` and ended its turn; its `Stop` hook held that turn inside
+  `codex app-server` until agy answered, so codex-subagent reported one turn whose final
+  answer carried agy's; the agy job was bound to the Codex subagent's thread.
+
+Not verified: the interactive Claude Code and Codex TUIs, `--approvals ask` with a real
+permission prompt (agy was configured to always proceed).
+
+## Development
+
+```bash
+python -m pytest tests          # uses tests/fake_agy.py and tests/fake_mem.py; needs pytest only
+```

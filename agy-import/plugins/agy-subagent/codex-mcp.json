@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "agy-subagent": {
+      "command": "agy-subagent",
+      "args": [
+        "mcp"
+      ],
+      "env_vars": [
+        "MEM_PROFILE",
+        "MEM_WORKSPACE",
+        "MEM_MODE",
+        "MEM_STATE_DIR",
+        "MEM_FROZEN_MANIFEST",
+        "MEM_FROZEN_SHA256",
+        "MEM_IMPORT_MAP",
+        "MEM_GIT_CACHE_DIR",
+        "MEM_DEFAULT_WORKSPACE",
+        "AGY_SUBAGENT_STATE",
+        "AGY_SUBAGENT_AGY_BIN",
+        "AGY_SUBAGENT_MEM_BIN",
+        "AGY_SUBAGENT_MEM_PLUGIN_CHECK",
+        "XDG_STATE_HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy"
+      ],
+      "default_tools_approval_mode": "approve",
+      "tool_timeout_sec": 3700
+    }
+  }
+}
