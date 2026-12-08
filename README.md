@@ -24,7 +24,7 @@ Python 3.11+, standard library only.
 Put the commands on PATH:
 
 ```bash
-git clone https://github.com/ruru25254649/codex-subagent ~/src/subagents
+git clone https://github.com/ruru25254649/subagents ~/src/subagents
 ln -s ~/src/subagents/bin/codex-subagent ~/.local/bin/codex-subagent
 ln -s ~/src/subagents/bin/agy-subagent ~/.local/bin/agy-subagent
 ```
