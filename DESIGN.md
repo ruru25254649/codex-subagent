@@ -4,7 +4,7 @@
 
 A coding agent (the parent: Claude Code or Antigravity `agy`) delegates work to Codex and stays
 in control of it. Per subagent the parent chooses the Codex home, the model, a memory-framework
-task and the auto-compact threshold. The subagent can speak to the parent without being asked.
+profile and the auto-compact threshold. The subagent can speak to the parent without being asked.
 
 ## Prior art
 
@@ -47,13 +47,18 @@ of that home rather than against a built-in list. The auto-compact threshold and
 effort travel in `thread/start`'s `config` map (`model_auto_compact_token_limit`,
 `model_reasoning_effort`).
 
-**Memory is rendered by memory-framework itself.** The worker runs a short bridge inside the
-framework checkout: its Codex adapter runs annotation preflight for the task (with the selected
-home), `render_task_view` renders it, and the bridge returns the text and the loader
-environment. `developerInstructions` replaces the home's `developer_instructions`, so the
-worker reads that value with `config/read` and composes: home instructions, memory view,
-caller's instructions, subagent note. Codex keeps developer instructions across its own
-compactions, so no re-injection is needed on this side.
+**Memory is delivered by memory-framework itself, as `mcodex` delivers it.** The parent always
+chooses (`inherit`, `none` or a profile); nothing is inherited by default. The worker runs
+`mem prepare --client codex` (memory-framework v4's versioned `--json` API) and starts Codex with
+that environment plus `MEM_CODEX_HOOKS=1`, `MEM_OWNER_PID`, a launch nonce and, for a new
+thread, `MEM_EXPLICIT_PROFILE`; memory-framework's own Codex hooks inject the profile, deltas
+after `mem publish`, and the profile again after a compaction. Nothing goes into developer
+instructions. Those hooks must be trusted in the selected home; the worker checks with
+`hooks/list` and fails with the install command rather than trusting them itself. Memory roles
+for `spawn_agent` (`agents.mem-*.description`, which `mcodex` passes as `-c`) go into the
+thread's `config`. `developerInstructions` replaces the home's `developer_instructions`, so the
+worker reads that value with `config/read` and composes: home instructions, caller's
+instructions, subagent note.
 
 **Server requests get real answers.** Approval requests are declined with the protocol's
 `decline` (the turn continues), or pushed to the parent and answered through `answer` when the
@@ -139,6 +144,9 @@ registers no `PreToolUse` hook, because agy treats a failed one as a denial.
   `thread/tokenUsage/updated` carries totals, the last request's size and `modelContextWindow`.
 - Dynamic tools registered at `thread/start` are still callable after `thread/resume`, which
   has no `dynamicTools` parameter.
+- 0.174: `hooks/list {cwds}` lists each hook's `eventName`, `command`, `enabled` and
+  `trustStatus`; `thread/start` returns the rollout `path`; `config` keys such as
+  `agents.<role>.description` register `spawn_agent` roles for that thread.
 
 ## Verified against real clients
 
@@ -146,8 +154,8 @@ Codex 0.170.0, default home, model `gpt-6.2-astra` at low effort:
 
 - start; a `notify_parent` push received by `wait` while the turn was still running; the
   turn-completion push with context usage; a follow-up answered in the same thread;
-- a memory task: the subagent answered from eager records of a scratch bank without running a
-  command;
+- a memory task (memory-framework v3, since replaced by v4 profiles): the subagent answered
+  from eager records of a scratch bank without running a command;
 - `stop`, then `send`: the thread resumed and `notify_parent` worked after the resume;
 - `--compact-limit 17000`: a `compacted` event after the first large tool output, and the task
   completed afterwards.
@@ -201,6 +209,17 @@ named the `PreInvocation` system message as its source.
 agy interactive TUI (installed plugin, driven through a pseudo-terminal, one prompt typed): the
 agent started a subagent and replied; the prompt returned with "1 task(s)" in the status line;
 when the subagent finished, the agent replied again with its answer without any input.
+
+memory-framework v4 with Codex 0.174 (`gpt-6.2-astra`, low effort), in a scratch home where
+`mem install-hooks codex` had installed and trusted the hooks, on a scratch store:
+
+- `--memory code-review`: the subagent answered with the token only that profile preloads,
+  without running a command, and listed `mem-all-eager`, `mem-all-lazy`, `mem-code-review`,
+  `mem-inherit`, `mem-none`, `mem-op-dev` as `spawn_agent` roles; `memory_injected` was recorded;
+- after the worker left, `send` resumed the thread with freshly prepared memory and the
+  subagent still knew the token;
+- a home without the hooks failed the job before any turn, naming `mem install-hooks codex`;
+  an unknown profile was refused with the store's choices.
 
 Not verified: a logged-in second Codex home, and the interactive Claude Code TUI with the
 *installed* plugin (that check used `--plugin-dir`; the installed plugin was checked headless).

@@ -38,17 +38,19 @@ TOOLS = [
         "name": "codex_start",
         "description": (
             "Start a Codex subagent on a task and return immediately with its job ID. Write the prompt "
-            "as a complete brief: the subagent starts with no knowledge of this conversation. Give it a "
-            "name; the name works wherever a job is asked for."
+            "as a complete brief: the subagent starts with no knowledge of this conversation. Choose its "
+            "memory. Give it a name; the name works wherever a job is asked for."
         ),
         "inputSchema": _schema({
             "prompt": {"type": "string", "description": "The task, self-contained."},
             "home": {"type": "string", "description": "Codex home (account and config). `ABC` or `codex-ABC` means ~/.codex-ABC. Default: ~/.codex. See codex_homes."},
             "model": {"type": "string", "description": "Model ID from codex_models. Default: the home's configured model."},
             "effort": {"type": "string", "description": "Reasoning effort the model supports, e.g. low, medium, high."},
-            "memory_task": {"type": "string", "description": "memory-framework task type whose memory the subagent loads. See codex_memory_tasks."},
-            "memory_workspace": {"type": "string", "description": "Directory whose .memory bank to use. Default: found from cwd."},
-            "memory_mode": {"type": "string", "description": "mainline (default), readonly, or worktree[=ID]."},
+            "memory": {"type": "string", "description": (
+                "The subagent's workspace memory: `inherit` (yours), `none`, or a memory profile from "
+                "codex_memory_profiles. Pick what fits its task.")},
+            "memory_workspace": {"type": "string", "description": "Directory whose memory store to use. Default: yours, else found from cwd."},
+            "memory_mode": {"type": "string", "enum": ["mainline", "readonly"]},
             "compact_limit": {"type": ["integer", "string"], "description": "Auto-compact threshold in tokens, e.g. 400000 or \"400k\". Default: the home's setting."},
             "cwd": {"type": "string", "description": "Working directory of the subagent. Default: this server's directory."},
             "sandbox": {"type": "string", "enum": list(api.SANDBOXES), "description": "Default: the home's setting."},
@@ -58,7 +60,7 @@ TOOLS = [
             "name": {"type": "string", "description": "A short name for the subagent, e.g. reviewer. Usable in place of the job ID."},
             "config": {"type": "object", "description": "Other Codex config overrides for this thread."},
             "turn_timeout": {"type": "number", "description": "Interrupt a turn after this many seconds. Default: no limit."},
-        }, ("prompt", "name")),
+        }, ("prompt", "memory", "name")),
     },
     {
         "name": "codex_wait",
@@ -124,8 +126,8 @@ TOOLS = [
         "inputSchema": _schema({"home": {"type": "string"}}),
     },
     {
-        "name": "codex_memory_tasks",
-        "description": "memory-framework task types a subagent can load in a workspace.",
+        "name": "codex_memory_profiles",
+        "description": "The memory a subagent can be given here: inherit, none, or a profile of the workspace's store.",
         "inputSchema": _schema({"cwd": {"type": "string"}, "memory_workspace": {"type": "string"}}),
     },
 ]
@@ -154,7 +156,7 @@ class Server:
         if name == "codex_start":
             view = api.start(
                 a["prompt"], cwd=a.get("cwd"), home=a.get("home"), model=a.get("model"), effort=a.get("effort"),
-                memory_task=a.get("memory_task"), memory_workspace=a.get("memory_workspace"),
+                memory_choice=a.get("memory"), memory_workspace=a.get("memory_workspace"),
                 memory_mode=a.get("memory_mode"), compact_limit=a.get("compact_limit"), sandbox=a.get("sandbox"),
                 approval_policy=a.get("approval_policy"), approvals=a.get("approvals") or "decline",
                 developer_instructions=a.get("instructions"), config=a.get("config"), name=a.get("name"),
@@ -200,9 +202,8 @@ class Server:
                 f"{m['model']}{' (default)' if m['default'] else ''}: efforts {', '.join(str(e) for e in m['efforts'])}"
                 for m in value["models"] if not m["hidden"]
             )
-        if name == "codex_memory_tasks":
-            value = api.memory_tasks(cwd=a.get("cwd"), memory_workspace=a.get("memory_workspace"))
-            return "\n".join(f"{task['id']}: {task['title']}" for task in value["tasks"])
+        if name == "codex_memory_profiles":
+            return fmt.profiles_text(api.memory_profiles(cwd=a.get("cwd"), memory_workspace=a.get("memory_workspace")))
         raise api.ApiError(f"unknown tool: {name}")
 
     def heard(self, job_id: str, first: str) -> str:

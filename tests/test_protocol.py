@@ -12,10 +12,10 @@ from pathlib import Path
 import pytest
 
 CLIENT_REQUESTS = {"initialize", "thread/start", "thread/resume", "thread/compact/start", "turn/start",
-                   "turn/steer", "turn/interrupt", "model/list", "config/read"}
+                   "turn/steer", "turn/interrupt", "model/list", "config/read", "hooks/list"}
+# The worker also answers `currentTime/read`, which Codex before 0.174 sent.
 SERVER_REQUESTS = {"item/tool/call", "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-                   "item/tool/requestUserInput", "item/permissions/requestApproval", "mcpServer/elicitation/request",
-                   "currentTime/read"}
+                   "item/tool/requestUserInput", "item/permissions/requestApproval", "mcpServer/elicitation/request"}
 NOTIFICATIONS = {"turn/started", "turn/completed", "item/completed", "thread/tokenUsage/updated",
                  "thread/compacted", "error"}
 FIELDS = {
@@ -35,6 +35,14 @@ FIELDS = {
     "ItemCompletedNotification": {"item"},
     "CommandExecutionRequestApprovalResponse": {"decision"},
     "ToolRequestUserInputResponse": {"answers"},
+    "HooksListParams": {"cwds"},
+    "HooksListResponse": {"data"},
+}
+# Fields of types defined inside a message's schema: (message, definition) -> fields.
+DEFINED = {
+    ("ThreadStartResponse", "Thread"): {"id", "path"},
+    ("HooksListResponse", "HooksListEntry"): {"hooks"},
+    ("HooksListResponse", "HookMetadata"): {"eventName", "enabled", "trustStatus"},
 }
 
 
@@ -62,10 +70,31 @@ def test_methods_used_exist(schema):
     assert "initialized" in methods(schema, "ClientNotification")
 
 
+def _file(schema: Path, name: str) -> dict:
+    (path,) = [p for p in (schema / f"{name}.json", schema / "v1" / f"{name}.json", schema / "v2" / f"{name}.json") if p.exists()][:1]
+    return json.loads(path.read_text())
+
+
+def _properties(value: dict, definitions: dict) -> set[str]:
+    """Fields of an object type, or of any variant of a union (`anyOf`/`oneOf`, `$ref`s followed)."""
+    if "$ref" in value:
+        return _properties(definitions.get(value["$ref"].rsplit("/", 1)[-1], {}), definitions)
+    found = set(value.get("properties", {}))
+    for variant in value.get("anyOf", []) + value.get("oneOf", []) + value.get("allOf", []):
+        found |= _properties(variant, definitions)
+    return found
+
+
 @pytest.mark.parametrize("name", sorted(FIELDS))
 def test_fields_used_exist(schema, name):
-    (path,) = [p for p in (schema / f"{name}.json", schema / "v1" / f"{name}.json", schema / "v2" / f"{name}.json") if p.exists()][:1]
-    assert not FIELDS[name] - set(json.loads(path.read_text()).get("properties", {}))
+    document = _file(schema, name)
+    assert not FIELDS[name] - _properties(document, document.get("definitions", {}))
+
+
+@pytest.mark.parametrize("name,definition", sorted(DEFINED))
+def test_defined_fields_used_exist(schema, name, definition):
+    definitions = _file(schema, name).get("definitions", {})
+    assert not DEFINED[(name, definition)] - _properties(definitions[definition], definitions)
 
 
 def test_capabilities_and_config_keys_used_exist(schema):

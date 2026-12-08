@@ -126,8 +126,8 @@ def _view(job: Job, record: dict | None = None) -> dict[str, object]:
     for key in ("effective", "usage", "last", "error"):
         if record.get(key):
             view[key] = record[key]
-    if spec.get("memory_task"):
-        view["memory_task"] = spec["memory_task"]
+    if spec.get("memory_choice"):
+        view["memory"] = (record.get("memory_view") or {}).get("profile") or spec["memory_choice"]
     view["undelivered_pushes"] = len(job.pending_pushes())
     return view
 
@@ -159,6 +159,8 @@ def describe_event(event: dict) -> str:
         )
     if kind == "failed":
         return f"failed: {event.get('error')}"
+    if kind == "memory_missing":
+        return f"ran without its workspace memory (profile {event.get('profile')}): {event.get('message')}"
     if kind == "message":
         return f"says ({event.get('phase') or 'commentary'}): {event.get('text')}"
     return f"{kind}: " + ", ".join(f"{k}={v}" for k, v in event.items() if k not in ("seq", "at", "type", "push"))
@@ -202,15 +204,19 @@ def _await_ready(job: Job, seconds: float) -> dict:
 
 
 def start(
-    prompt: str, *, cwd: str | None = None, home: str | None = None, model: str | None = None,
-    effort: str | None = None, memory_task: str | None = None, memory_workspace: str | None = None,
-    memory_mode: str | None = None, memory_framework: str | None = None, compact_limit: object = None,
+    prompt: str, *, memory_choice: str | None, cwd: str | None = None, home: str | None = None, model: str | None = None,
+    effort: str | None = None, memory_workspace: str | None = None, memory_mode: str | None = None,
+    compact_limit: object = None,
     sandbox: str | None = None, approval_policy: str | None = None, approvals: str = "decline",
     developer_instructions: str | None = None, config: dict | None = None, name: str | None = None,
     parent: str | None = None, host: str | None = None, linger: float = 900, turn_timeout: float = 0,
     push_commentary: bool = False, validate_model: bool = True, ready_timeout: float = 45,
 ) -> dict[str, object]:
-    """Start a Codex subagent on a task. Returns at once; the work continues in the background."""
+    """Start a Codex subagent on a task. Returns at once; the work continues in the background.
+
+    `memory_choice` is the subagent's workspace memory, chosen by the caller: `inherit` (the caller's own
+    memory-framework profile), `none`, or a profile of the workspace's store.
+    """
     if not isinstance(prompt, str) or not prompt.strip():
         raise ApiError("prompt is empty")
     directory = Path(cwd or os.getcwd()).expanduser()
@@ -227,13 +233,12 @@ def start(
         raise ApiError(f"approval_policy must be one of {', '.join(APPROVAL_POLICIES)}")
     if approvals not in ("decline", "ask"):
         raise ApiError("approvals must be `decline` or `ask`")
-    if memory_mode and not memory_task:
-        raise ApiError("memory_mode needs memory_task")
-    if memory_task:
-        try:
-            memory.framework_root(memory_framework)
-        except memory.MemorySetupError as exc:
-            raise ApiError(str(exc)) from exc
+    if memory_mode and memory_mode not in ("mainline", "readonly"):
+        raise ApiError("memory_mode must be `mainline` or `readonly`")
+    try:
+        selection = memory.resolve(memory_choice, workspace=memory_workspace, mode=memory_mode, cwd=str(directory))
+    except memory.MemorySetupError as exc:
+        raise ApiError(str(exc)) from exc
     if config is not None and not isinstance(config, dict):
         raise ApiError("config must be an object of Codex config overrides")
     if parent is None:
@@ -241,8 +246,8 @@ def start(
         host = host or detected
     spec = {
         "cwd": str(directory.resolve()), "home": str(home_path), "home_label": homes.label_of(home_path),
-        "codex_bin": codex_bin, "model": model, "effort": effort, "memory_task": memory_task,
-        "memory_workspace": memory_workspace, "memory_mode": memory_mode, "memory_framework": memory_framework,
+        "codex_bin": codex_bin, "model": model, "effort": effort,
+        "memory_choice": str(memory_choice).strip(), "memory": selection,
         "compact_limit": parse_tokens(compact_limit), "sandbox": sandbox, "approval_policy": approval_policy,
         "approvals": approvals, "developer_instructions": developer_instructions, "config": config or {},
         "linger": float(linger), "turn_timeout": float(turn_timeout), "push_commentary": bool(push_commentary),
@@ -258,7 +263,7 @@ def start(
     if view["status"] == "failed":
         raise ApiError(f"job {job.id} could not start: {record.get('error')}")
     if view["status"] == "starting":
-        view["note"] = "still starting (memory preflight or Codex startup); wait reports the outcome"
+        view["note"] = "still starting (memory preparation or Codex startup); wait reports the outcome"
     return view
 
 
@@ -479,13 +484,12 @@ def models(home: str | None = None) -> dict[str, object]:
     }
 
 
-def memory_tasks(*, cwd: str | None = None, memory_workspace: str | None = None, memory_mode: str | None = None,
-                 memory_framework: str | None = None, home: str | None = None) -> dict[str, object]:
-    """Memory task types the subagent can be given in this workspace."""
+def memory_profiles(*, cwd: str | None = None, memory_workspace: str | None = None) -> dict[str, object]:
+    """The memory a subagent can be given here: `inherit` (yours), `none`, or a profile of the store."""
     try:
-        return memory.tasks(
-            framework=memory_framework, workspace=memory_workspace, mode=memory_mode,
-            codex_home=homes.resolve(home), codex_bin=codex_executable(), cwd=str(Path(cwd or os.getcwd())),
-        )
-    except (memory.MemorySetupError, homes.HomeError, AppServerError) as exc:
+        listing = memory.profiles(workspace=memory_workspace, cwd=str(Path(cwd or os.getcwd())))
+    except memory.MemorySetupError as exc:
         raise ApiError(str(exc)) from exc
+    own = (os.environ.get("MEM_PROFILE") or "").strip()
+    listing["inherit"] = own or None
+    return listing

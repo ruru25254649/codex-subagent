@@ -42,10 +42,10 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--home", help="Codex home: ABC or codex-ABC means ~/.codex-ABC; default ~/.codex")
     start.add_argument("--model")
     start.add_argument("--effort", help="reasoning effort the model supports, e.g. low, medium, high")
-    start.add_argument("--memory-task", help="memory-framework task type to load into the subagent")
-    start.add_argument("--memory-workspace", help="directory whose .memory bank to use (default: found from cwd)")
-    start.add_argument("--memory-mode", help="mainline, readonly or worktree[=ID]")
-    start.add_argument("--memory-framework", help="memory-framework checkout (default: MEMORY_FRAMEWORK_ROOT)")
+    start.add_argument("--memory", required=True, metavar="PROFILE",
+                       help="the subagent's workspace memory: inherit (yours), none, or a profile (see memory-profiles)")
+    start.add_argument("--memory-workspace", help="directory whose memory store to use (default: yours, else found from cwd)")
+    start.add_argument("--memory-mode", choices=("mainline", "readonly"), help="default: yours, else mainline")
     start.add_argument("--compact-limit", help="auto-compact threshold in tokens, e.g. 400k")
     start.add_argument("--cwd", help="working directory of the subagent (default: here)")
     start.add_argument("--sandbox", choices=api.SANDBOXES, help="default: the Codex home's own setting")
@@ -110,9 +110,9 @@ def _parser() -> argparse.ArgumentParser:
 
     command("homes", "list Codex homes on this machine")
     command("models", "list the models a Codex home offers").add_argument("--home")
-    tasks = command("memory-tasks", "list memory task types available here")
-    for option in ("--cwd", "--memory-workspace", "--memory-mode", "--memory-framework", "--home"):
-        tasks.add_argument(option)
+    profiles = command("memory-profiles", "list the memory a subagent can be given here")
+    profiles.add_argument("--cwd")
+    profiles.add_argument("--memory-workspace")
 
     adopt = command("adopt", "bind a job to the parent agent that started it")
     adopt.add_argument("job")
@@ -184,9 +184,9 @@ def run(arguments: argparse.Namespace) -> int:
     if name == "start":
         view = api.start(
             _prompt(arguments.prompt), cwd=arguments.cwd, home=arguments.home, model=arguments.model,
-            effort=arguments.effort, memory_task=arguments.memory_task,
+            effort=arguments.effort, memory_choice=arguments.memory,
             memory_workspace=arguments.memory_workspace, memory_mode=arguments.memory_mode,
-            memory_framework=arguments.memory_framework, compact_limit=arguments.compact_limit,
+            compact_limit=arguments.compact_limit,
             sandbox=arguments.sandbox, approval_policy=arguments.approval_policy, approvals=arguments.approvals,
             developer_instructions=arguments.instructions, config=_config(arguments.config),
             name=arguments.name, parent=arguments.parent, linger=arguments.linger,
@@ -244,19 +244,28 @@ def run(arguments: argparse.Namespace) -> int:
                 mark = " (default)" if model["default"] else ""
                 print(f"{model['model']}{mark}: efforts {', '.join(str(e) for e in model['efforts'])}")
         _emit(arguments, api.models(arguments.home), text)
-    elif name == "memory-tasks":
-        value = api.memory_tasks(
-            cwd=arguments.cwd, memory_workspace=arguments.memory_workspace, memory_mode=arguments.memory_mode,
-            memory_framework=arguments.memory_framework, home=arguments.home,
-        )
-        _emit(arguments, value, lambda v: print("\n".join(f"{task['id']}: {task['title']}" for task in v["tasks"])))
+    elif name == "memory-profiles":
+        value = api.memory_profiles(cwd=arguments.cwd, memory_workspace=arguments.memory_workspace)
+        _emit(arguments, value, lambda v: print(fmt.profiles_text(v)))
     elif name == "adopt":
         _emit(arguments, api.adopt(arguments.job, arguments.parent, arguments.host), _print_job)
     return 0
 
 
+def _parse(argv: list[str] | None) -> argparse.Namespace:
+    parser = _parser()
+    arguments, extra = parser.parse_known_args(argv)
+    # argparse leaves a positional prompt unread when options sit between it and the job
+    # (`send JOB --effort high "text"`); take it as the prompt.
+    if extra and getattr(arguments, "prompt", "unset") is None and len(extra) == 1 and not extra[0].startswith("-"):
+        arguments.prompt = extra[0]
+    elif extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    return arguments
+
+
 def main(argv: list[str] | None = None) -> int:
-    arguments = _parser().parse_args(argv)
+    arguments = _parse(argv)
     try:
         return run(arguments)
     except api.ApiError as exc:

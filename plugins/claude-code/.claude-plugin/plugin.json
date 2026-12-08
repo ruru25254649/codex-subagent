@@ -1,5 +1,5 @@
 {
   "name": "codex-subagent",
-  "description": "Delegate work to OpenAI Codex running as a background subagent, choosing its Codex home (account), model, memory task and auto-compact limit, and hear what it pushes back.",
-  "version": "0.1.0"
+  "description": "Delegate work to OpenAI Codex running as a background subagent, choosing its Codex home (account), model, memory and auto-compact limit, and hear what it pushes back.",
+  "version": "0.2.0"
 }

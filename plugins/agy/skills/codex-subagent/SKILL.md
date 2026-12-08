@@ -1,6 +1,6 @@
 ---
 name: codex-subagent
-description: Delegate a task to OpenAI Codex running as a background subagent, with a chosen Codex home (account), model, memory task and auto-compact limit. Use when the user asks for Codex, a Codex subagent or a named Codex account such as "codex-ABC", or wants a second implementation, review or investigation done by Codex.
+description: Delegate a task to OpenAI Codex running as a background subagent, with a chosen Codex home (account), model, memory and auto-compact limit. Use when the user asks for Codex, a Codex subagent or a named Codex account such as "codex-ABC", or wants a second implementation, review or investigation done by Codex.
 ---
 
 # Codex as a subagent
@@ -10,13 +10,15 @@ so the prompt you give it is its whole brief.
 
 ## Start
 
-Call `codex_start` with `prompt` and whichever of these the user asked for:
+Call `codex_start` with `prompt`, `name` and `memory`, and whichever of these the user asked for.
+
+Choose its `memory` every time: `inherit` gives it your own memory profile, `none` gives it none,
+or name a profile of the workspace's memory store (`codex_memory_profiles` lists them). Pick the
+memory that fits the subagent's task, not necessarily yours.
 
 - `home`: which Codex account and config to use. `ABC` or `codex-ABC` means `~/.codex-ABC`;
   omit it for the default `~/.codex`. `codex_homes` lists what exists.
 - `model`, `effort`: omit them to use that home's configured model. `codex_models` lists valid values.
-- `memory_task`: a memory-framework task type whose memory the subagent loads
-  (`codex_memory_tasks` lists them). Pick the one that matches the subagent's work.
 - `compact_limit`: auto-compact threshold in tokens, such as `400k`.
 - `sandbox`, `approval_policy`: omit them to keep the home's settings.
 

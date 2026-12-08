@@ -9,6 +9,10 @@ request it receives in $FAKE_CODEX_LOG. The prompt text selects behaviour:
     SLOW            keep the turn open until it is steered or interrupted
     COMPACT         report a context compaction
     CRASH           exit in the middle of the turn
+
+memory-framework's Codex hooks are listed as installed and trusted unless $FAKE_CODEX_MEM_HOOKS is
+`missing` or `untrusted`. With MEM_CODEX_HOOKS=1 the first prompt "injects" MEM_PROFILE's header into
+the thread's rollout file, unless $FAKE_CODEX_MEM_INJECT is `0`.
 """
 import json
 import os
@@ -49,8 +53,28 @@ def message(text, phase):
                                                  "item": {"type": "agentMessage", "id": "m", "text": text, "phase": phase}}})
 
 
+MEM_EVENTS = ("sessionStart", "userPromptSubmit", "preToolUse", "subagentStart", "postCompact")
+
+
+def mem_hooks():
+    mode = os.environ.get("FAKE_CODEX_MEM_HOOKS", "trusted")
+    if mode == "missing":
+        return []
+    return [{"key": f"hooks.json:{event}:0:0", "eventName": event, "enabled": True,
+             "command": f"/bin/sh -c 'if [ \"${{MEM_CODEX_HOOKS:-}}\" = \"1\" ]; then exec mem hook codex {event}; fi'",
+             "trustStatus": "untrusted" if mode == "untrusted" and event == "userPromptSubmit" else "trusted"}
+            for event in MEM_EVENTS]
+
+
+def rollout(thread):
+    return os.path.join(THREADS, f"rollout-{thread}.jsonl")
+
+
 def run_turn(turn_id, prompt):
     thread = state["thread"]
+    if os.environ.get("MEM_CODEX_HOOKS") == "1" and os.environ.get("FAKE_CODEX_MEM_INJECT") != "0" and state["turn"] == 1:
+        with open(rollout(thread), "a") as handle:
+            handle.write(json.dumps({"type": "hook", "text": f"# Workspace memory - profile `{os.environ.get('MEM_PROFILE')}`"}) + "\n")
     send({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn_id, "status": "inProgress", "items": []}}})
     status, final = "completed", f"echo: {prompt}"
     if "NOTIFY:" in prompt:
@@ -92,7 +116,7 @@ def run_turn(turn_id, prompt):
 
 def thread_result(params, thread_id):
     config = params.get("config") or {}
-    return {"thread": {"id": thread_id}, "model": params.get("model") or "fake-default",
+    return {"thread": {"id": thread_id, "path": rollout(thread_id)}, "model": params.get("model") or "fake-default",
             "reasoningEffort": config.get("model_reasoning_effort") or "medium",
             "sandbox": {"type": params.get("sandbox") or "workspaceWrite"},
             "approvalPolicy": params.get("approvalPolicy") or "never"}
@@ -115,7 +139,9 @@ def main():
                 entry[0].set()
             continue
         log({"method": method, "params": params, "codex_home": os.environ.get("CODEX_HOME"),
-             "memory_task": os.environ.get("MEMORY_TASK"), "cwd": os.getcwd()})
+             "mem": {k: v for k, v in os.environ.items() if k.startswith(("MEM_", "MEMORY_"))},
+             "leaked": sorted(k for k in os.environ if k.startswith(("CLAUDE_CODE_", "ANTIGRAVITY_", "CODEX_SUBAGENT_PARENT"))),
+             "path": os.environ.get("PATH", ""), "cwd": os.getcwd()})
         if request_id is None:
             continue
         if method == "initialize":
@@ -129,12 +155,15 @@ def main():
                 {"id": "fake-big", "model": "fake-big", "displayName": "Fake Big", "isDefault": False, "hidden": False,
                  "defaultReasoningEffort": "high", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
             ], "nextCursor": None}})
+        elif method == "hooks/list":
+            send({"id": request_id, "result": {"data": [{"cwd": (params.get("cwds") or [""])[0], "hooks": mem_hooks()}]}})
         elif method == "config/read":
             send({"id": request_id, "result": {"config": {"developer_instructions": os.environ.get("FAKE_CODEX_USER_INSTRUCTIONS")}}})
         elif method == "thread/start":
             state["thread"] = "thread-" + os.urandom(4).hex()
             os.makedirs(THREADS, exist_ok=True)
             open(os.path.join(THREADS, state["thread"]), "w").close()
+            open(rollout(state["thread"]), "a").close()
             send({"id": request_id, "result": thread_result(params, state["thread"])})
         elif method == "thread/resume":
             if not os.path.exists(os.path.join(THREADS, str(params.get("threadId")))):

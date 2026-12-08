@@ -1,6 +1,6 @@
 ---
 name: codex-subagent
-description: Delegate a task to OpenAI Codex running as a background subagent, with a chosen Codex home (account), model, memory task and auto-compact limit. Use when the user asks for Codex, a Codex subagent or a named Codex account such as "codex-ABC", or wants a second implementation, review or investigation done by Codex.
+description: Delegate a task to OpenAI Codex running as a background subagent, with a chosen Codex home (account), model, memory and auto-compact limit. Use when the user asks for Codex, a Codex subagent or a named Codex account such as "codex-ABC", or wants a second implementation, review or investigation done by Codex.
 ---
 
 # Codex as a subagent
@@ -11,23 +11,26 @@ starts with no knowledge of this conversation, so the prompt you give it is its 
 ## Start
 
 ```bash
-codex-subagent start --name reviewer "the complete brief" [options]
+codex-subagent start --name reviewer --memory M "the complete brief" [options]
 ```
 
-Give every subagent a short `--name`; the name works wherever a job is asked for. Add whichever
-of these the user asked for:
+Give every subagent a short `--name`; the name works wherever a job is asked for.
+
+Choose its `--memory` every time: `inherit` gives it your own memory profile, `none` gives it
+none, or name a profile of the workspace's memory store (`codex-subagent memory-profiles` lists
+them). Pick the memory that fits the subagent's task, not necessarily yours.
+
+Add whichever of these the user asked for:
 
 - `--home ABC`: which Codex account and config to use. `ABC` or `codex-ABC` means
   `~/.codex-ABC`; omit it for the default `~/.codex`. `codex-subagent homes` lists what exists.
 - `--model M --effort E`: omit them to use that home's configured model.
   `codex-subagent models --home ABC` lists valid values.
-- `--memory-task T`: a memory-framework task type whose memory the subagent loads
-  (`codex-subagent memory-tasks` lists them). Pick the one that matches the subagent's work.
 - `--compact-limit 400k`: auto-compact threshold in tokens.
 - `--sandbox`, `--approval-policy`: omit them to keep the home's settings.
 - `--cwd DIR`.
 
-For a long brief, pipe it: `codex-subagent start --name reviewer - <<'EOF' ... EOF`.
+For a long brief, pipe it: `codex-subagent start --name reviewer --memory M - <<'EOF' ... EOF`.
 
 ## Hear back
 

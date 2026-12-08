@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import queue
+import secrets
 import signal
 import sys
 import time
@@ -26,6 +27,10 @@ from .store import Job, StoreError
 
 FINAL_PUSH_LIMIT = 12000
 NOTIFY_LIMIT = 4000
+# The parent's own session, sandbox and messaging variables; a subagent (or a subagent of its own,
+# started from its shell) must not take them for its own.
+PARENT_PREFIXES = ("CLAUDE_CODE_", "CLAUDECODE", "CODEX_THREAD", "CODEX_SESSION", "CODEX_SANDBOX", "ANTIGRAVITY_")
+PARENT_VARIABLES = ("CODEX_SUBAGENT_PARENT", "CODEX_SUBAGENT_HOST", "AGY_SUBAGENT_PARENT", "AGY_SUBAGENT_HOST")
 
 NOTIFY_TOOL = {
     "type": "function",
@@ -99,34 +104,62 @@ class Worker:
         self.stop_requested: str | None = None
         self.interrupting = False
         self.compacted_in_turn = False
+        self.memory_checked = bool(self.record.get("memory_checked"))
 
     # -- startup -----------------------------------------------------------------
+
+    def environment(self) -> dict[str, str]:
+        environment = {
+            key: value for key, value in memory.child_environment(dict(os.environ)).items()
+            if not key.startswith(PARENT_PREFIXES) and key not in PARENT_VARIABLES
+        }
+        environment["CODEX_HOME"] = str(self.spec["home"])
+        selection = self.spec.get("memory")
+        if not isinstance(selection, dict):
+            return environment
+        self.job.append_event("memory_preparing", profile=selection.get("profile"))
+        prepared = memory.prepare(selection, cwd=self.spec["cwd"], owner_pid=os.getpid())
+        environment.update(prepared["env"])
+        environment["PATH"] = prepared["path_dir"] + os.pathsep + environment.get("PATH", "")
+        environment["MEM_CODEX_HOOKS"] = "1"
+        environment["MEM_OWNER_PID"] = str(os.getpid())
+        environment["MEM_LAUNCH_NONCE"] = secrets.token_hex(16)
+        if not self.thread:
+            # A resumed thread keeps the profile it was bound to, as `mcodex resume` does.
+            environment["MEM_EXPLICIT_PROFILE"] = "1"
+        self.job.update(memory_view={k: prepared[k] for k in ("profile", "workspace", "mode", "store")})
+        self.job.append_event(
+            "memory_ready", profile=prepared["profile"], workspace=prepared["workspace"], mode=prepared["mode"],
+            store=prepared["store"], counts=prepared["counts"],
+        )
+        return environment
+
+    def check_hooks(self, home: Path) -> None:
+        """Memory reaches Codex only through memory-framework's hooks, trusted in the selected home."""
+        assert self.server is not None
+        try:
+            listed = self.server.request("hooks/list", {"cwds": [self.spec["cwd"]]}, timeout=30)
+        except AppServerError as exc:
+            self.job.append_event("warning", message=f"hook list unavailable, memory hooks not checked: {exc}")
+            return
+        data = listed.get("data") if isinstance(listed.get("data"), list) else []
+        hooks = data[0].get("hooks") if data and isinstance(data[0], dict) else []
+        problem = memory.hooks_problem([h for h in hooks or [] if isinstance(h, dict)], home)
+        if problem:
+            raise Stop("failed", problem)
 
     def start_server(self) -> None:
         spec = self.spec
         home = Path(spec["home"])
-        environment = os.environ.copy()
-        environment["CODEX_HOME"] = str(home)
         instructions: list[str] = []
-        if spec.get("memory_task"):
-            self.job.append_event("memory_preparing", task=spec["memory_task"])
-            prepared = memory.prepare(
-                str(spec["memory_task"]), framework=spec.get("memory_framework"),
-                workspace=spec.get("memory_workspace"), mode=spec.get("memory_mode"),
-                codex_home=home, codex_bin=spec["codex_bin"], cwd=spec["cwd"],
-            )
-            environment.update(prepared["environment"])
-            environment["MEMORY_SESSION_ID"] = self.job.id
-            instructions.append(str(prepared["instructions"]).strip())
-            self.job.append_event(
-                "memory_ready", task=spec["memory_task"], workspace=prepared.get("workspace"),
-                mode=prepared.get("mode"), loaded=prepared.get("loaded"), lazy=prepared.get("lazy"),
-            )
-        self.server = AppServer(env=environment, cwd=spec["cwd"], executable=spec["codex_bin"])
+        self.server = AppServer(env=self.environment(), cwd=spec["cwd"], executable=spec["codex_bin"])
         initialized = self.server.initialize(version=__version__)
         actual_home = initialized.get("codexHome")
         if isinstance(actual_home, str) and Path(actual_home).resolve() != home.resolve():
             raise Stop("failed", f"Codex started in home {actual_home}, not the selected {home}")
+        selection = spec.get("memory")
+        if isinstance(selection, dict):
+            self.check_hooks(home)
 
         model = spec.get("model")
         if model and spec.get("validate_model", True):
@@ -149,6 +182,10 @@ class Worker:
             overrides["model_auto_compact_token_limit"] = int(spec["compact_limit"])
         if spec.get("effort"):
             overrides["model_reasoning_effort"] = spec["effort"]
+        if isinstance(selection, dict):
+            # Its own `spawn_agent` subagents choose their memory the same way (memory-framework's hook
+            # refuses a generic spawn without a `mem-*` role).
+            overrides.update(memory.role_overrides(selection.get("profiles") or []))
         params: dict[str, object] = {
             "cwd": spec["cwd"],
             "developerInstructions": "\n\n---\n\n".join(instructions) + "\n",
@@ -180,7 +217,8 @@ class Worker:
         }
         # The first message is already queued; do not report a moment of idleness before it starts.
         status = "running" if self.job.has_commands() else "idle"
-        self.job.update(status=status, thread=self.thread, effective=effective, pid=os.getpid(), error=None)
+        rollout = thread.get("path") if isinstance(thread.get("path"), str) else self.record.get("rollout")
+        self.job.update(status=status, thread=self.thread, rollout=rollout, effective=effective, pid=os.getpid(), error=None)
         self.job.append_event(kind, thread=self.thread, **{k: v for k, v in effective.items() if v is not None})
 
     def check_model(self, model: str, effort: object) -> None:
@@ -272,6 +310,26 @@ class Worker:
             truncated=clipped, final_path=str(path), error=last["error"], usage=self.usage,
             duration_s=last["duration_s"],
         )
+        self.check_memory()
+
+    def check_memory(self) -> None:
+        """Once, after the first turn: did memory-framework's hook inject the profile? A silent failure is pushed."""
+        selection = self.spec.get("memory")
+        if self.memory_checked or not isinstance(selection, dict):
+            return
+        self.memory_checked = True
+        self.job.update(memory_checked=True)
+        record = self.job.read()
+        profile = (record.get("memory_view") or {}).get("profile") or selection.get("profile")
+        found = memory.transcript_has_profile(record.get("rollout"), str(profile))
+        if found is None:
+            return  # No rollout to read: nothing to check against.
+        if found:
+            self.job.append_event("memory_injected", profile=profile)
+        else:
+            self.job.append_event("memory_missing", push=True, profile=profile, message=(
+                "Codex ran the turn without the workspace memory; check memory-framework's Codex hooks in "
+                f"{self.spec['home']} (`mem install-hooks codex`) and that `mem` works"))
 
     # -- messages from Codex -------------------------------------------------------
 

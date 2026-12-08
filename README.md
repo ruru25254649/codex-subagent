@@ -8,8 +8,9 @@ Per subagent you choose:
 - the **Codex home**: `codex-ABC` means `~/.codex-ABC`, so each subagent can run under a
   different account and configuration;
 - the **model** and reasoning effort;
-- a **memory task**: a [memory-framework](https://github.com/platelett/memory-framework) task
-  type whose memory the subagent loads, as `memory-codex --task` would;
+- its **memory**: a [memory-framework](https://github.com/platelett/memory-framework) v4
+  profile, delivered as `mcodex` delivers it. The parent always chooses: `inherit` (its own
+  profile), `none`, or a profile of the workspace's store;
 - the **auto-compact threshold** of its context.
 
 Underneath, every subagent is a thread in its own `codex app-server` process. Python 3.11+,
@@ -52,7 +53,7 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 | cancel / stop | `cancel JOB`, `stop JOB` | `codex_cancel` | Interrupt the turn / end the Codex process (the thread stays resumable) |
 | answer | `answer JOB REQUEST DECISION` | `codex_answer` | Answer an approval request or question |
 | compact | `compact JOB` | | Compact an idle job's context now |
-| discovery | `homes`, `models [--home H]`, `memory-tasks` | `codex_homes`, `codex_models`, `codex_memory_tasks` | What can be selected |
+| discovery | `homes`, `models [--home H]`, `memory-profiles` | `codex_homes`, `codex_models`, `codex_memory_profiles` | What can be selected |
 
 `start` options (the MCP tool has the same names with underscores):
 
@@ -60,8 +61,8 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 |---|---|---|
 | `--home H` | `ABC`, `codex-ABC` or a path | `$CODEX_HOME`, else `~/.codex` |
 | `--model M`, `--effort E` | checked against that home's `model/list` | the home's configured model |
-| `--memory-task T` | memory-framework task type | no memory |
-| `--memory-workspace DIR`, `--memory-mode M`, `--memory-framework DIR` | which bank, `mainline`/`readonly`/`worktree[=ID]`, which checkout | found from `--cwd`; `mainline`; `MEMORY_FRAMEWORK_ROOT` or `memory-codex` on PATH |
+| `--memory inherit\|none\|PROFILE` | the subagent's memory: the caller's own profile (when it was started by `mclaude`, `mcodex` or `magy`), none, or a profile of the store (`memory-profiles`) | required |
+| `--memory-workspace DIR`, `--memory-mode mainline\|readonly` | which store, and whether the subagent may write to it | the caller's, else found from `--cwd`; the caller's, else `mainline` |
 | `--compact-limit N` | auto-compact threshold in tokens (`400k`) | the home's setting |
 | `--sandbox`, `--approval-policy` | passed to Codex | the home's settings; nothing is forced |
 | `--approvals decline\|ask` | what to do when Codex asks for approval | `decline`; `ask` pushes the request to the parent |
@@ -70,7 +71,7 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 
 ```console
 $ codex-subagent start --name perf --home ABC --model gpt-6.2-astra --effort high \
-    --memory-task build --compact-limit 400k "Find why the nightly build is slow."
+    --memory build --compact-limit 400k "Find why the nightly build is slow."
 cx-1a2b3c4d "perf": running - home codex-ABC, model gpt-6.2-astra (high), memory build, auto-compact at 400000 tokens, turns 0
 ```
 
@@ -133,11 +134,16 @@ the calling conversation. A job is addressed by its ID or by the `--name` it was
 - `start` creates a job directory, queues the prompt and spawns a detached worker. The worker
   starts `codex app-server` with `CODEX_HOME` set to the selected home and checks that Codex
   reports that home.
-- With a memory task, the worker asks the memory-framework checkout to preflight and render the
-  task with its Codex adapter. The view becomes the thread's developer instructions, after the
-  home's own `developer_instructions` and before the subagent note; the loader's environment
-  (`MEMORY_WORKSPACE`, `MEMORY_TASK`, ...) is set for the Codex process. A job whose memory
-  cannot be prepared fails before Codex starts.
+- With a memory profile, the worker runs `mem prepare --client codex` and starts Codex with
+  that session environment and `MEM_CODEX_HOOKS=1`, as `mcodex` does. memory-framework's Codex
+  hooks then inject the profile at the first prompt, a compact delta after an external
+  `mem publish`, and the profile again after a compaction. Each memory choice is also a
+  `spawn_agent` role of the thread (`mem-<profile>`, `mem-inherit`, `mem-none`), so the
+  subagent's own subagents choose theirs too. The caller's own `MEM_*` session is not passed on.
+- The worker checks with `hooks/list` that those hooks are installed and trusted in the selected
+  home, and fails the job otherwise, naming the command that installs them. After the first
+  turn it looks for the injected profile in the thread's rollout and pushes `memory_missing`
+  if it is not there.
 - The worker writes every event to `events.jsonl` with a sequence number. Callers read files;
   no request depends on a long-lived connection.
 - After `--linger` seconds without a turn the worker exits. The thread remains in the Codex
@@ -145,8 +151,8 @@ the calling conversation. A job is addressed by its ID or by the `--name` it was
   to clean up when the host session ends.
 
 State lives in `$CODEX_SUBAGENT_STATE` (default `~/.local/state/codex-subagent`).
-`CODEX_SUBAGENT_CODEX_BIN` selects the Codex executable (default: `codex` on PATH; shell
-aliases do not apply).
+`CODEX_SUBAGENT_CODEX_BIN` selects the Codex executable and `CODEX_SUBAGENT_MEM_BIN` the `mem`
+CLI (default: on PATH; shell aliases do not apply).
 
 ## Limits
 
@@ -157,14 +163,18 @@ aliases do not apply).
 - A push started by a Claude Code *subagent* is delivered to that session's main agent: the
   session ID is all a hook or command can see.
 - Token usage and the auto-compact limit are per Codex thread. Compaction itself is Codex's.
-- Tested with codex-cli 0.170.0. The `notify_parent` tool needs the app-server's experimental
-  `dynamicTools`.
+- Memory needs memory-framework v4 (`mem` on PATH) and its Codex hooks trusted in each home a
+  subagent with memory uses: `CODEX_HOME=~/.codex-ABC mem install-hooks codex` once per home
+  (`mcodex` does it for the home it starts in). codex-subagent never trusts hooks itself.
+- Tested with codex-cli 0.170.0 and 0.174. The `notify_parent` tool needs the app-server's
+  experimental `dynamicTools`.
 - `DESIGN.md` lists what was run against real Codex and real hosts, and what was not.
 
 ## Development
 
 ```bash
-python -m pytest tests          # uses tests/fake_codex.py; needs pytest only
+python -m pytest tests          # uses tests/fake_codex.py and tests/fake_mem.py; needs pytest only
 ```
 
-The memory tests run when a memory-framework checkout sits next to this repository.
+`tests/test_protocol.py` checks every method and field used against the installed Codex's own
+protocol schema.

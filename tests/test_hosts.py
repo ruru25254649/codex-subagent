@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from codex_subagent import api, hostpush, memory, store
+from codex_subagent import api, fmt, hostpush, store
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CLI = REPOSITORY / "bin" / "codex-subagent"
@@ -28,7 +28,7 @@ def hook(monkeypatch, capsys, host: str, event: str, payload: dict):
 
 
 def test_claude_hooks_deliver_each_push_once(codex, monkeypatch, capsys):
-    view = api.start("NOTIFY:tests are green", parent="session-1", name="checker")
+    view = api.start("NOTIFY:tests are green", memory_choice="none", parent="session-1", name="checker")
     codex.settle(view["job"])
     assert hook(monkeypatch, capsys, "claude", "PostToolUse", {"session_id": "another-session"}) is None
     assert hook(monkeypatch, capsys, "claude", "PostToolUse", {"session_id": "session-1", "agent_id": "sub"}) is None
@@ -53,7 +53,7 @@ def stop_hook(session: str, **environment: str) -> subprocess.Popen:
 
 
 def test_claude_stop_hook_delivers_an_unread_push_at_once(codex):
-    view = api.start("done", parent="session-2")
+    view = api.start("done", memory_choice="none", parent="session-2")
     codex.settle(view["job"])
     hook_process = stop_hook("session-2")
     assert hook_process.wait(timeout=10) == 2
@@ -63,7 +63,7 @@ def test_claude_stop_hook_delivers_an_unread_push_at_once(codex):
 
 
 def test_claude_stop_hook_stays_as_the_listener_and_wakes_the_agent(codex):
-    view = api.start("SLOW NOTIFY:need a decision", parent="session-3", name="builder")
+    view = api.start("SLOW NOTIFY:need a decision", memory_choice="none", parent="session-3", name="builder")
     assert api.wait(view["job"], timeout=10)["reason"] == "push"  # The agent has heard the first message.
     listener = stop_hook("session-3")
     time.sleep(1.2)
@@ -78,7 +78,7 @@ def test_claude_stop_hook_stays_as_the_listener_and_wakes_the_agent(codex):
 
 
 def test_listener_leaves_without_taking_a_push_when_the_host_is_gone(codex):
-    view = api.start("SLOW", parent="session-4")
+    view = api.start("SLOW", memory_choice="none", parent="session-4")
     codex.settle(view["job"], "running")
     listener = stop_hook("session-4")
     time.sleep(0.8)
@@ -102,7 +102,7 @@ def test_hooks_never_break_the_host(codex, monkeypatch, capsys):
 
 
 def test_agy_hook_adopts_mcp_started_jobs_and_injects_their_pushes(codex, monkeypatch, capsys):
-    view = api.start("NOTIFY:found the bug", parent="mcp-77-abc", host="mcp")
+    view = api.start("NOTIFY:found the bug", memory_choice="none", parent="mcp-77-abc", host="mcp")
     codex.settle(view["job"])
     conversation = "2797a912-0fb9-4dd7-8cdf-833a89e8e7a4"
     assert hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation}) == {}
@@ -124,7 +124,7 @@ def test_agy_hook_adopts_mcp_started_jobs_and_injects_their_pushes(codex, monkey
 
 def test_agy_stop_listens_while_a_job_is_working(codex, monkeypatch, capsys):
     conversation = "11111111-2222-3333-4444-555555555555"
-    view = api.start("SLOW", parent=conversation)
+    view = api.start("SLOW", memory_choice="none", parent=conversation)
     codex.settle(view["job"], "running")
     monkeypatch.setenv("CODEX_SUBAGENT_LISTEN", "0.6")
     quiet = hook(monkeypatch, capsys, "agy", "Stop", {"conversationId": conversation, "terminationReason": "NO_TOOL_CALL"})
@@ -139,7 +139,7 @@ def test_agy_stop_listens_while_a_job_is_working(codex, monkeypatch, capsys):
 
 def test_agy_stop_hook_yields_when_another_channel_delivers(codex):
     conversation = "99999999-2222-3333-4444-555555555555"
-    view = api.start("SLOW", parent=conversation)
+    view = api.start("SLOW", memory_choice="none", parent=conversation)
     codex.settle(view["job"], "running")
     heard: list[str] = []
     listener = threading.Thread(target=lambda: heard.append(hostpush._listen(conversation, 30, yield_to_others=True)))
@@ -169,14 +169,14 @@ def test_plugin_shims_are_silent_without_jobs_or_without_the_cli(codex, tmp_path
     done = subprocess.run(["sh", str(REPOSITORY / plugin), event], input='{"conversationId":"x","session_id":"x"}',
                           env=environment, capture_output=True, text=True)
     assert (done.returncode, done.stdout) == (0, expected)
-    api.start("x", parent="x")  # Jobs exist now, but the CLI cannot be found.
+    api.start("x", memory_choice="none", parent="x")  # Jobs exist now, but the CLI cannot be found.
     environment = dict(os.environ, CODEX_SUBAGENT_BIN="/no/such/codex-subagent")
     done = subprocess.run(["sh", str(REPOSITORY / plugin), event], input="{}", env=environment, capture_output=True, text=True)
     assert (done.returncode, done.stdout) == (0, expected)
 
 
 def test_plugin_shim_reaches_the_hook_through_the_cli(codex):
-    view = api.start("ready", parent="session-9")
+    view = api.start("ready", memory_choice="none", parent="session-9")
     codex.settle(view["job"])
     environment = dict(os.environ, CODEX_SUBAGENT_BIN=str(CLI))
     done = subprocess.run(["sh", str(REPOSITORY / "plugins/claude-code/hooks/hook.sh"), "PostToolUse"],
@@ -227,10 +227,10 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
         assert hello["serverInfo"]["name"] == "codex-subagent" and hello["protocolVersion"] == "2025-06-18"
         tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
         assert {"codex_start", "codex_wait", "codex_send", "codex_status", "codex_result", "codex_cancel"} <= set(tools)
-        assert tools["codex_start"]["inputSchema"]["required"] == ["prompt", "name"]
-        assert {"home", "model", "memory_task", "compact_limit"} <= set(tools["codex_start"]["inputSchema"]["properties"])
+        assert tools["codex_start"]["inputSchema"]["required"] == ["prompt", "memory", "name"]
+        assert {"home", "model", "memory", "memory_workspace", "compact_limit"} <= set(tools["codex_start"]["inputSchema"]["properties"])
 
-        text, failed = client.tool("codex_start", prompt="NOTIFY:step one", home="ABC", compact_limit="300k", name="mcp-job")
+        text, failed = client.tool("codex_start", prompt="NOTIFY:step one", memory="none", home="ABC", compact_limit="300k", name="mcp-job")
         assert not failed and "home codex-ABC" in text and "auto-compact at 300000 tokens" in text
         job_id = text.split()[0]
         assert store.Job(job_id).read()["parent"].startswith("mcp-")
@@ -243,7 +243,7 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
         assert "echo: again" in client.tool("codex_wait", job=job_id, timeout_seconds=10)[0]
         assert client.tool("codex_result", job=job_id) == ("echo: again", False)
         assert job_id in client.tool("codex_status")[0]
-        assert client.tool("codex_start", prompt="x", home="missing")[1] is True
+        assert client.tool("codex_start", prompt="x", memory="none", home="missing")[1] is True
         assert "missing argument" in client.tool("codex_send", job=job_id)[0]
         assert client.request("nope")["error"]["code"] == -32601
     finally:
@@ -257,7 +257,7 @@ def test_mcp_listen_mode_makes_start_and_send_bring_back_the_report(codex):
     try:
         client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
         began = time.monotonic()
-        text, failed = client.tool("codex_start", prompt="SLOW NOTIFY:which branch?", name="asker")
+        text, failed = client.tool("codex_start", prompt="SLOW NOTIFY:which branch?", memory="none", name="asker")
         assert not failed and time.monotonic() - began > 0.3
         assert 'cx-' in text and '"asker"' in text and "which branch?" in text and "It is still working." in text
         job_id = text.split()[0]
@@ -271,10 +271,10 @@ def test_mcp_listen_mode_makes_start_and_send_bring_back_the_report(codex):
 
 def test_agy_hook_binds_a_backgrounded_start_by_its_name(codex, monkeypatch, capsys):
     conversation = "77777777-2222-3333-4444-555555555555"
-    older = api.start("SLOW", parent="mcp-1-aaa", host="mcp", name="builder")
+    older = api.start("SLOW", memory_choice="none", parent="mcp-1-aaa", host="mcp", name="builder")
     time.sleep(1.1)
-    newer = api.start("SLOW", parent="mcp-1-aaa", host="mcp", name="builder")
-    other = api.start("SLOW", parent="mcp-1-aaa", host="mcp", name="tester")
+    newer = api.start("SLOW", memory_choice="none", parent="mcp-1-aaa", host="mcp", name="builder")
+    other = api.start("SLOW", memory_choice="none", parent="mcp-1-aaa", host="mcp", name="tester")
     backgrounded = "Tool call was moved to the background as task-4."
     for call in (
         {"name": "mcp_codex-subagent_codex_codex_start", "args": {"prompt": "x", "name": "builder"}},
@@ -293,7 +293,7 @@ def test_agy_hook_binds_a_backgrounded_start_by_its_name(codex, monkeypatch, cap
 
 def test_agy_stop_does_not_hold_the_turn_while_a_call_is_listening(codex, monkeypatch, capsys):
     conversation = "88888888-2222-3333-4444-555555555555"
-    view = api.start("SLOW", parent=conversation)
+    view = api.start("SLOW", memory_choice="none", parent=conversation)
     codex.settle(view["job"], "running")
     monkeypatch.setenv("CODEX_SUBAGENT_LISTEN", "30")
     release = threading.Event()
@@ -321,7 +321,7 @@ def run_cli(*arguments: str, **environment: str) -> subprocess.CompletedProcess:
 
 
 def test_cli_detects_the_parent_and_waits_for_pushes(codex):
-    started = run_cli("start", "--json", "--home", "ABC", "--name", "cli", "NOTIFY:from cli",
+    started = run_cli("start", "--json", "--memory", "none", "--home", "ABC", "--name", "cli", "NOTIFY:from cli",
                       CLAUDE_CODE_SESSION_ID="claude-session-7")
     view = json.loads(started.stdout)
     assert started.returncode == 0 and view["parent"] == "claude-session-7" and view["home"] == "codex-ABC"
@@ -341,13 +341,13 @@ def test_cli_detects_the_parent_and_waits_for_pushes(codex):
 
 
 def test_cli_wait_times_out_with_status_3_and_errors_with_1(codex):
-    view = api.start("SLOW", parent="p")
+    view = api.start("SLOW", memory_choice="none", parent="p")
     timed_out = run_cli("wait", view["job"], "--timeout", "0.5")
     assert timed_out.returncode == 3 and "Timed out with jobs still working" in timed_out.stdout
     missing = run_cli("status", "cx-00000000")
     assert missing.returncode == 1 and "error: unknown job" in missing.stderr
     assert json.loads(run_cli("status", "--json", "cx-00000000").stdout) == {"error": "unknown job: cx-00000000"}
-    piped = subprocess.run([str(CLI), "start", "--json", "--parent", "p", "-"], input="from stdin",
+    piped = subprocess.run([str(CLI), "start", "--json", "--memory", "none", "--parent", "p", "-"], input="from stdin",
                            capture_output=True, text=True, timeout=60)
     job = json.loads(piped.stdout)["job"]
     assert "echo: from stdin" in run_cli("wait", job, "--timeout", "15").stdout
@@ -356,71 +356,85 @@ def test_cli_wait_times_out_with_status_3_and_errors_with_1(codex):
 # -- memory-framework ----------------------------------------------------------------
 
 
-def framework() -> Path | None:
-    for candidate in (os.environ.get("CODEX_SUBAGENT_TEST_MEMORY_FRAMEWORK"), REPOSITORY.parent / "memory-framework"):
-        if candidate and (Path(candidate) / "lib" / "memory_framework").is_dir():
-            return Path(candidate)
-    return None
+def mem_calls(codex) -> list[list[str]]:
+    log = Path(os.environ["FAKE_MEM_LOG"])
+    return [json.loads(line)["argv"] for line in log.read_text().splitlines()] if log.exists() else []
 
 
-_BANK = r'''
-import sys
-from pathlib import Path
-framework, root = Path(sys.argv[1]), Path(sys.argv[2])
-sys.path[:0] = [str(framework / "lib"), str(framework / "clients")]
-from memory_framework.preflight import ensure_task_annotations
-from memory_framework.workspace import Workspace
-memory = root / ".memory"
-(memory / "categories/reference").mkdir(parents=True)
-(memory / "categories/reference/docs.md").write_text(
-    '+++\nid = "reference.docs"\ntitle = "Docs"\nlayer = "reference"\n+++\n\n## Scope\n\nDocs.\n\n## Boundary\n\nNothing else.\n')
-(memory / "records/reference/docs").mkdir(parents=True)
-(memory / "records/reference/docs/port.md").write_text(
-    '+++\nid = "reference.docs.port"\ntitle = "Port"\nlayer = "reference"\ncategory = "docs"\n'
-    'load_when = "Read when work concerns the port."\n+++\n\n## Knowledge\n\nBANK_MARKER the port is 48213.\n')
-def synth(value):
-    if "enum" in value:
-        return "not-always" if "not-always" in value["enum"] else "lazy"
-    return {key: synth(item) for key, item in value.get("properties", {}).items()}
-workspace = Workspace(root, framework_root=framework)
-for task in ("all-lazy", "all-eager"):
-    ensure_task_annotations(workspace, task, classify=lambda corpus, schema: (0, synth(schema)), client_name="test")
-'''
-
-
-@pytest.fixture
-def bank(codex, tmp_path):
-    root = framework()
-    if root is None:
-        pytest.skip("no memory-framework checkout next to this repository")
-    workspace = tmp_path / "bank"
-    workspace.mkdir()
-    subprocess.run([sys.executable, str(root / "scripts" / "memory.py"), "--workspace", str(workspace), "init"],
-                   check=True, capture_output=True)
-    subprocess.run([sys.executable, "-c", _BANK, str(root), str(workspace)], check=True, capture_output=True)
-    return root, workspace
-
-
-def test_memory_task_becomes_developer_instructions_and_session_environment(codex, bank):
-    root, workspace = bank
-    listed = api.memory_tasks(memory_workspace=str(workspace), memory_framework=str(root))
-    assert {"all-lazy", "all-eager"} <= {task["id"] for task in listed["tasks"]}
-    view = api.start("x", memory_task="all-eager", memory_workspace=str(workspace), memory_mode="readonly",
-                     memory_framework=str(root), home="ABC", parent="p")
-    assert view["memory_task"] == "all-eager"
+def test_a_profile_reaches_codex_through_mem_and_its_hooks(codex, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "the-parent")
+    monkeypatch.setenv("MEM_PROFILE", "ops")  # The caller's own memory session, not the subagent's.
+    monkeypatch.setenv("MEM_STATE_DIR", "/kept")
+    view = api.start("x", memory_choice="code-review", parent="p")
     codex.settle(view["job"])
-    start = codex.requests("thread/start")[0]
-    assert "BANK_MARKER the port is 48213." in start["params"]["developerInstructions"]
-    assert start["params"]["developerInstructions"].rstrip().endswith("keep working.")
-    assert start["memory_task"] == "all-eager"
-    ready = [event for event in api.events(view["job"])["events"] if event["type"] == "memory_ready"][0]
-    assert (ready["mode"], ready["loaded"], ready["lazy"]) == ("readonly", 1, 0)
+    prepare = [argv for argv in mem_calls(codex) if argv[0] == "prepare"]
+    assert prepare and prepare[0][:5] == ["prepare", "--client", "codex", "--profile", "code-review"]
+    started = codex.requests("thread/start")[0]
+    mem = started["mem"]
+    assert mem["MEM_PROFILE"] == "code-review" and mem["MEM_CODEX_HOOKS"] == "1" and mem["MEM_EXPLICIT_PROFILE"] == "1"
+    assert mem["MEM_STATE_DIR"] == "/kept" and mem["MEM_OWNER_PID"] and mem["MEM_LAUNCH_NONCE"]
+    assert started["leaked"] == [] and started["path"].split(os.pathsep)[0] == str(REPOSITORY / "tests")
+    config = started["params"]["config"]
+    assert {"agents.mem-inherit.description", "agents.mem-none.description", "agents.mem-code-review.description",
+            "agents.mem-ops.description"} <= set(config)
+    assert "Workspace memory" not in started["params"]["developerInstructions"]
+    status = api.status(view["job"])
+    assert status["memory"] == "code-review" and "memory code-review" in fmt.job_text(status)
+    kinds = [event["type"] for event in api.events(view["job"])["events"]]
+    assert {"memory_preparing", "memory_ready", "memory_injected"} <= set(kinds) and "memory_missing" not in kinds
 
 
-def test_unknown_memory_task_fails_the_job_before_codex_starts(codex, bank):
-    root, workspace = bank
-    with pytest.raises(api.ApiError, match="unknown memory task 'nope'. Available: .*all-eager"):
-        api.start("x", memory_task="nope", memory_workspace=str(workspace), memory_framework=str(root))
-    assert not codex.requests("initialize")
-    with pytest.raises(memory.MemorySetupError, match="is not a memory-framework checkout"):
-        memory.framework_root(str(workspace))
+def test_inherit_takes_the_callers_profile_and_none_skips_mem(codex, monkeypatch):
+    monkeypatch.setenv("MEM_PROFILE", "ops")
+    monkeypatch.setenv("MEM_MODE", "readonly")
+    inherited = api.start("x", memory_choice="inherit", parent="p")
+    codex.settle(inherited["job"])
+    assert codex.requests("thread/start")[0]["mem"]["MEM_PROFILE"] == "ops"
+    prepare = [argv for argv in mem_calls(codex) if argv[0] == "prepare"][0]
+    assert prepare[prepare.index("--mode") + 1] == "readonly"
+    calls = len(mem_calls(codex))
+    plain = api.start("x", memory_choice="none", parent="p")
+    codex.settle(plain["job"])
+    assert len(mem_calls(codex)) == calls
+    started = codex.requests("thread/start")[1]
+    assert started["mem"] == {} and "config" not in started["params"]
+    assert api.status(plain["job"])["memory"] == "none"
+
+
+def test_memory_needs_trusted_hooks_and_a_silent_miss_is_pushed(codex, monkeypatch):
+    monkeypatch.setenv("FAKE_CODEX_MEM_HOOKS", "untrusted")
+    with pytest.raises(api.ApiError, match=r"Codex hooks are not trusted or disabled \(userPromptSubmit\).*mem install-hooks codex"):
+        api.start("x", memory_choice="ops", parent="p")
+    monkeypatch.setenv("FAKE_CODEX_MEM_HOOKS", "missing")
+    with pytest.raises(api.ApiError, match="Codex hooks are missing"):
+        api.start("x", memory_choice="ops", parent="p")
+    assert not codex.requests("thread/start")
+    monkeypatch.setenv("FAKE_CODEX_MEM_HOOKS", "trusted")
+    monkeypatch.setenv("FAKE_CODEX_MEM_INJECT", "0")
+    view = api.start("x", memory_choice="ops", parent="p")
+    codex.settle(view["job"])
+    missing = [event for event in api.events(view["job"])["events"] if event["type"] == "memory_missing"]
+    assert len(missing) == 1 and missing[0]["push"]
+    assert "ran without its workspace memory (profile ops)" in api.describe_event(missing[0])
+
+
+def test_resume_prepares_memory_again_without_rebinding(codex):
+    view = api.start("first", memory_choice="ops", parent="p", linger=0.3)
+    codex.settle(view["job"])
+    codex.settle(view["job"], "detached")
+    api.send(view["job"], "second")
+    codex.settle(view["job"])
+    resumed = codex.requests("thread/resume")[0]
+    assert resumed["mem"]["MEM_PROFILE"] == "ops" and "MEM_EXPLICIT_PROFILE" not in resumed["mem"]
+    assert len([argv for argv in mem_calls(codex) if argv[0] == "prepare"]) == 2
+
+
+def test_memory_profiles_lists_the_choices(codex, monkeypatch):
+    monkeypatch.setenv("MEM_PROFILE", "ops")
+    value = api.memory_profiles()
+    assert value["inherit"] == "ops" and [p["id"] for p in value["profiles"]] == ["code-review", "ops", "none"]
+    text = run_cli("memory-profiles").stdout
+    assert "- inherit: your own memory (profile ops)" in text and "- code-review: code-review title" in text
+    monkeypatch.setenv("CODEX_SUBAGENT_MEM_BIN", "/no/such/mem")
+    with pytest.raises(api.ApiError, match="mem profiles"):
+        api.memory_profiles()

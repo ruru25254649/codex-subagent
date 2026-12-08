@@ -1,12 +1,18 @@
-"""Give a Codex subagent a memory-framework task view.
+"""Workspace memory for a Codex subagent, through memory-framework v4's `mem` CLI (`--json`, API v4).
 
-memory-framework's own `memory-codex` launcher injects the selected task's
-rendered Memory as Codex developer instructions and exports a few environment
-variables for the loader. This module asks the same framework code for the same
-two things, so a subagent started here behaves like a `memory-codex --task`
-session. It runs the framework in a child Python process: the framework is a
-separate checkout with its own module names, and annotation preflight may run
-a Codex classifier for minutes.
+The parent chooses each subagent's memory; nothing is inherited by default:
+
+- `none`: no workspace memory;
+- `inherit`: the memory profile, workspace and mode of the calling agent, when it was started
+  by `mclaude`, `mcodex` or `magy` (read from the `MEM_*` variables those launchers export);
+- a profile of the workspace's store (`memory-profiles` lists them).
+
+The memory is delivered the way `mcodex` delivers it: `mem prepare --client codex` gives the
+session environment, and memory-framework's Codex hooks (`mem install-hooks codex`, gated on
+`MEM_CODEX_HOOKS=1`) inject the profile at the session's first prompt, a compact delta after an
+external `mem publish`, and again after a compaction. Each memory choice is also registered as a
+`spawn_agent` role (`mem-<profile>`, `mem-inherit`, `mem-none`) for this thread only, so the
+subagent's own subagents get memory the same way. Nothing goes into developer instructions.
 """
 from __future__ import annotations
 
@@ -14,144 +20,186 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
+
+RESERVED = ("inherit", "none")
+ROLE_PREFIX = "mem-"
+# The memory-framework hooks a Codex home needs for memory (`mem install-hooks codex`).
+HOOK_EVENTS = ("sessionStart", "userPromptSubmit", "preToolUse", "subagentStart", "postCompact")
+# The calling agent's own memory session (memory-framework's launchers export these); a subagent
+# never inherits them as they are. Configuration such as MEM_STATE_DIR and a frozen policy
+# (MEM_FROZEN_MANIFEST, MEM_FROZEN_SHA256) is kept, so `mem prepare` applies it to the subagent too.
+_SESSION_VARIABLES = (
+    "MEM_API_VERSION", "MEM_CLIENT", "MEM_PROFILE", "MEM_MODE", "MEM_SNAPSHOT", "MEM_SESSION_ID",
+    "MEM_GENERATION_ID", "MEM_WORKSPACE", "MEM_AGY_HOOKS", "MEM_CODEX_HOOKS", "MEM_CLAUDE_HOOKS",
+    "MEM_CONVERSATION_ID", "MEM_LAUNCH_NONCE", "MEM_EXPLICIT_PROFILE", "MEM_OWNER_PID",
+)
+_LEGACY_PREFIX = "MEMORY_"  # memory-framework v3
 
 
 class MemorySetupError(Exception):
-    """Memory could not be prepared; the subagent must not start without it."""
+    """The requested memory cannot be prepared; the subagent must not start without it."""
 
 
-_BRIDGE = r'''
-import json, os, sys
-from pathlib import Path
-
-framework = Path(sys.argv[1]).resolve()
-action, task, mode, codex_home, codex_bin = sys.argv[2:7]
-sys.path[:0] = [str(framework / "clients"), str(framework / "lib")]
-os.umask(0o077)
-try:
-    from base import prepare_session_workspace
-    from codex.adapter import CodexAdapter
-    from memory_framework.errors import MemoryFrameworkError
-    from memory_framework.modes import active_session_mode, parse_session_mode
-    from memory_framework.rendering import render_task_view
-except Exception as exc:
-    print(json.dumps({"error": f"{framework} is not a usable memory-framework checkout: {exc}"}))
-    raise SystemExit(2)
-
-try:
-    session_mode = parse_session_mode(mode, explicit=True) if mode else active_session_mode()
-    workspace, resolved, meta, main_root = prepare_session_workspace(
-        session_mode, framework_root=framework, list_tasks=(action == "list"),
-    )
-    cwd = Path.cwd().resolve()
-    adapter = CodexAdapter(
-        workspace, codex_home=Path(codex_home), executable=codex_bin, launch_cwd=cwd,
-        effective_cwd=cwd, session_mode=resolved, worktree_meta=meta, main_workspace_root=main_root,
-    )
-    tasks = adapter.available_tasks()
-    listing = [{"id": key, "title": getattr(value, "title", key)} for key, value in tasks.items()]
-    if action == "list":
-        print(json.dumps({"workspace": str(workspace.root), "mode": resolved.env_value(), "tasks": listing}))
-        raise SystemExit(0)
-    if task not in tasks:
-        names = ", ".join(item["id"] for item in listing)
-        raise MemoryFrameworkError(f"unknown memory task {task!r}. Available: {names}")
-    adapter.ensure_task_annotations(task)
-    rendered = render_task_view(
-        workspace, task, write_manifest=False, session_mode=resolved.env_value(),
-        worktree_meta=meta, persist_output=False,
-    )
-    environment = {
-        "MEMORY_CLIENT": "codex",
-        "MEMORY_WORKSPACE": str(workspace.root),
-        "MEMORY_FRAMEWORK_ROOT": str(framework),
-        "MEMORY_MODE": resolved.env_value(),
-        "MEMORY_TASK": task,
-    }
-    if resolved.is_worktree and main_root is not None:
-        environment["MEMORY_MAIN_WORKSPACE"] = str(main_root)
-    print(json.dumps({
-        "instructions": str(rendered["content"]),
-        "environment": environment,
-        "workspace": str(workspace.root),
-        "mode": resolved.env_value(),
-        "loaded": len(rendered["loaded"]),
-        "lazy": len(rendered["lazy"]),
-    }))
-except MemoryFrameworkError as exc:
-    print(json.dumps({"error": str(exc)}))
-    raise SystemExit(2)
-'''
-
-
-def framework_root(explicit: str | None = None) -> Path:
-    candidates = [explicit, os.environ.get("CODEX_SUBAGENT_MEMORY_FRAMEWORK"), os.environ.get("MEMORY_FRAMEWORK_ROOT")]
-    launcher = shutil.which("memory-codex")
-    if launcher:
-        candidates.append(str(Path(launcher).resolve().parent.parent))
-    for candidate in candidates:
-        if not candidate:
-            continue
-        path = Path(candidate).expanduser()
-        if (path / "lib" / "memory_framework").is_dir() and (path / "clients" / "codex").is_dir():
-            return path.resolve()
-        if candidate is explicit:
-            raise MemorySetupError(f"{path} is not a memory-framework checkout")
+def mem_executable() -> str:
+    explicit = os.environ.get("CODEX_SUBAGENT_MEM_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("mem")
+    if found:
+        return found
     raise MemorySetupError(
-        "cannot find memory-framework. Pass memory_framework, set MEMORY_FRAMEWORK_ROOT, "
-        "or put memory-codex on PATH."
+        "memory-framework's `mem` is not on PATH (install memory-framework v4, or set CODEX_SUBAGENT_MEM_BIN)"
     )
 
 
-def _run(
-    action: str, *, task: str, framework: str | None, workspace: str | None, mode: str | None,
-    codex_home: Path, codex_bin: str, cwd: str, timeout: float,
-) -> dict[str, object]:
-    root = framework_root(framework)
-    environment = os.environ.copy()
-    if workspace:
-        environment["MEMORY_WORKSPACE"] = str(Path(workspace).expanduser().resolve())
-    # The bridge decides the mode from its argument; a stale parent value must not leak in.
-    if mode:
-        environment.pop("MEMORY_MODE", None)
-    environment["CODEX_HOME"] = str(codex_home)
+def _run(arguments: list[str], *, cwd: str | None, timeout: float = 120) -> dict:
+    command = [mem_executable(), *arguments, "--json"]
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _BRIDGE, str(root), action, task, mode or "", str(codex_home), codex_bin],
-            cwd=cwd, env=environment, text=True, capture_output=True, timeout=timeout,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
-        raise MemorySetupError(f"memory-framework did not finish preparing {task!r} in {timeout:.0f}s") from None
-    except OSError as exc:
-        raise MemorySetupError(f"cannot run memory-framework: {exc}") from exc
-    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+        done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MemorySetupError(f"`mem {arguments[0]}` failed: {exc}") from exc
+    if done.returncode != 0:
+        message = (done.stderr.strip() or done.stdout.strip() or f"exit status {done.returncode}").splitlines()[-1]
+        raise MemorySetupError(f"`mem {arguments[0]}`: {message}")
     try:
-        value = json.loads(lines[-1]) if lines else None
-    except ValueError:
-        value = None
+        value = json.loads(done.stdout)
+    except ValueError as exc:
+        raise MemorySetupError(f"`mem {arguments[0]}` did not print JSON") from exc
     if not isinstance(value, dict):
-        detail = (completed.stderr or completed.stdout).strip().splitlines()[-3:]
-        raise MemorySetupError("memory-framework failed: " + " | ".join(detail))
-    if "error" in value:
-        raise MemorySetupError(str(value["error"]))
+        raise MemorySetupError(f"`mem {arguments[0]}` printed an unexpected result")
     return value
 
 
-def prepare(
-    task: str, *, framework: str | None, workspace: str | None, mode: str | None,
-    codex_home: Path, codex_bin: str, cwd: str, timeout: float = 1200,
-) -> dict[str, object]:
-    """Preflight and render one task. Returns `instructions` and the session `environment`."""
-    return _run("render", task=task, framework=framework, workspace=workspace, mode=mode,
-                codex_home=codex_home, codex_bin=codex_bin, cwd=cwd, timeout=timeout)
+def profiles(*, workspace: str | None = None, cwd: str | None = None) -> dict:
+    """The memory profiles a subagent can be given: `{workspace, store, profiles: [{id, title}]}`."""
+    arguments = ["profiles"]
+    workspace = workspace or os.environ.get("MEM_WORKSPACE") or None
+    if workspace:
+        arguments += ["--workspace", workspace]
+    value = _run(arguments, cwd=cwd)
+    found = [p for p in value.get("profiles") or [] if isinstance(p, dict) and p.get("id")]
+    return {
+        "workspace": value.get("workspace"),
+        "store": value.get("store"),
+        "profiles": [{"id": str(p["id"]), "title": str(p.get("title") or "")} for p in found],
+    }
 
 
-def tasks(
-    *, framework: str | None, workspace: str | None, mode: str | None,
-    codex_home: Path, codex_bin: str, cwd: str,
-) -> dict[str, object]:
-    return _run("list", task="", framework=framework, workspace=workspace, mode=mode,
-                codex_home=codex_home, codex_bin=codex_bin, cwd=cwd, timeout=60)
+def choices_text(listing: dict) -> str:
+    ids = [p["id"] for p in listing.get("profiles") or [] if p["id"] not in RESERVED]
+    return ", ".join(["inherit", "none", *ids])
+
+
+def resolve(choice: str | None, *, workspace: str | None = None, mode: str | None = None,
+            cwd: str | None = None) -> dict | None:
+    """The memory a new subagent gets, as `{profile, workspace, mode, inherited, profiles}`, or None."""
+    choice = (choice or "").strip()
+    if not choice:
+        raise MemorySetupError(
+            "choose the subagent's memory: `inherit` (yours), `none`, or a profile (see memory-profiles)"
+        )
+    if choice == "none":
+        return None
+    if choice == "inherit":
+        profile = (os.environ.get("MEM_PROFILE") or "").strip()
+        if profile == "none":
+            return None
+        if not profile:
+            raise MemorySetupError(
+                "`inherit`: you have no memory profile to pass on (you were not started by mclaude, mcodex "
+                "or magy). Choose a profile or `none`."
+            )
+        workspace = workspace or os.environ.get("MEM_WORKSPACE") or None
+        listing = profiles(workspace=workspace, cwd=cwd)
+        return {
+            "profile": profile, "workspace": workspace or listing.get("workspace"),
+            "mode": mode or os.environ.get("MEM_MODE") or None, "inherited": True, "profiles": listing["profiles"],
+        }
+    listing = profiles(workspace=workspace, cwd=cwd)
+    if choice not in [p["id"] for p in listing["profiles"]]:
+        raise MemorySetupError(
+            f"unknown memory profile {choice!r} in {listing.get('workspace')}. Choose one of: {choices_text(listing)}"
+        )
+    return {
+        "profile": choice, "workspace": listing.get("workspace"),
+        "mode": mode or os.environ.get("MEM_MODE") or None, "inherited": False, "profiles": listing["profiles"],
+    }
+
+
+def child_environment(base: dict[str, str]) -> dict[str, str]:
+    """The calling agent's environment without its own memory session."""
+    return {
+        key: value for key, value in base.items()
+        if key not in _SESSION_VARIABLES and not key.startswith(_LEGACY_PREFIX)
+    }
+
+
+def prepare(selection: dict, *, cwd: str, owner_pid: int) -> dict:
+    """`mem prepare --client codex` for the selection: `{env, path_dir, store, profile, workspace, mode, counts}`."""
+    arguments = ["prepare", "--client", "codex", "--profile", str(selection["profile"]), "--owner-pid", str(owner_pid)]
+    if selection.get("workspace"):
+        arguments += ["--workspace", str(selection["workspace"])]
+    if selection.get("mode"):
+        arguments += ["--mode", str(selection["mode"])]
+    value = _run(arguments, cwd=cwd)
+    env = value.get("env") if isinstance(value.get("env"), dict) else {}
+    # Like mcodex: the directory `mem` was found in, symlinks not followed.
+    mem_dir = str(Path(os.path.abspath(mem_executable())).parent)
+    return {
+        "env": {str(k): str(v) for k, v in env.items()},
+        "path_dir": mem_dir,
+        "store": value.get("store"),
+        "profile": env.get("MEM_PROFILE") or selection["profile"],
+        "workspace": env.get("MEM_WORKSPACE") or selection.get("workspace"),
+        "mode": env.get("MEM_MODE") or selection.get("mode"),
+        "counts": value.get("counts") or {},
+    }
+
+
+def role_overrides(listing: list[dict]) -> dict[str, str]:
+    """Thread config registering one `spawn_agent` role per memory choice, as mcodex does with `-c`."""
+    choices = [("inherit", "the same memory profile as you"), ("none", "no workspace memory")]
+    choices += [(p["id"], f"the `{p['id']}` memory profile ({p['title'] or p['id']})")
+                for p in listing if p["id"] not in RESERVED]
+    return {
+        f"agents.{ROLE_PREFIX}{choice}.description": (
+            f"General-purpose subagent (all your tools, your model) with {what}. For a general subagent pick the "
+            "`mem-*` type whose memory fits the task; specialized types start without workspace memory. "
+            'With fork_turns="all" it also sees your history and memory.'
+        )
+        for choice, what in choices
+    }
+
+
+def hooks_problem(hooks: list[dict], home: Path) -> str | None:
+    """Why Codex would not inject memory in this home, or None: memory-framework's hooks must be trusted."""
+    if hooks and not any("command" in hook for hook in hooks):
+        return None  # This Codex does not show hook commands; the first turn's check still reports a miss.
+    found: dict[str, dict] = {}
+    for hook in hooks:
+        command = str(hook.get("command") or "")
+        if "MEM_CODEX_HOOKS" in command and "hook codex" in command:
+            found.setdefault(str(hook.get("eventName")), hook)
+    missing = [event for event in HOOK_EVENTS if event not in found]
+    untrusted = [event for event, hook in found.items()
+                 if hook.get("trustStatus") != "trusted" or hook.get("enabled") is False]
+    if not missing and not untrusted:
+        return None
+    what = f"missing ({', '.join(missing)})" if missing else f"not trusted or disabled ({', '.join(untrusted)})"
+    return (
+        f"memory-framework's Codex hooks are {what} in {home}, so Codex would not inject memory. "
+        f"Install and trust them once: `CODEX_HOME={home} mem install-hooks codex` (or start mcodex there once)."
+    )
+
+
+def transcript_has_profile(path: str | None, profile: str) -> bool | None:
+    """Whether a Codex rollout shows the injected profile; None when there is nothing to read."""
+    if not path:
+        return None
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return f"# Workspace memory - profile `{profile}`" in text

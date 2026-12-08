@@ -29,10 +29,16 @@ def codex(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_SUBAGENT_CODEX_BIN", str(REPOSITORY / "tests" / "fake_codex.py"))
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     monkeypatch.setenv("FAKE_CODEX_THREADS", str(tmp_path / "threads"))
+    monkeypatch.setenv("CODEX_SUBAGENT_MEM_BIN", str(REPOSITORY / "tests" / "fake_mem.py"))
+    monkeypatch.setenv("FAKE_MEM_PROFILES", "code-review,ops")
+    monkeypatch.setenv("FAKE_MEM_LOG", str(tmp_path / "mem-calls.jsonl"))
     for name in ("CODEX_HOME", "CODEX_SUBAGENT_PARENT", "CODEX_SUBAGENT_HOST", "CLAUDE_CODE_SESSION_ID",
-                 "ANTIGRAVITY_CONVERSATION_ID", "MEMORY_FRAMEWORK_ROOT", "MEMORY_WORKSPACE", "MEMORY_MODE",
-                 "XDG_STATE_HOME", "FAKE_CODEX_REPORT_HOME", "FAKE_CODEX_USER_INSTRUCTIONS"):
+                 "ANTIGRAVITY_CONVERSATION_ID", "XDG_STATE_HOME", "FAKE_CODEX_REPORT_HOME",
+                 "FAKE_CODEX_USER_INSTRUCTIONS", "FAKE_CODEX_MEM_HOOKS", "FAKE_CODEX_MEM_INJECT"):
         monkeypatch.delenv(name, raising=False)
+    for name in list(os.environ):
+        if name.startswith(("MEM_", "MEMORY_")):
+            monkeypatch.delenv(name)
     monkeypatch.chdir(workdir)
 
     class Machine:
