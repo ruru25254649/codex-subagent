@@ -225,8 +225,10 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
     try:
         hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
         assert hello["serverInfo"]["name"] == "codex-subagent" and hello["protocolVersion"] == "2025-06-18"
+        assert "returns a job ID at once" in hello["instructions"]
         tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
         assert {"codex_start", "codex_wait", "codex_send", "codex_status", "codex_result", "codex_cancel"} <= set(tools)
+        assert "return immediately with its job ID" in tools["codex_start"]["description"]
         assert tools["codex_start"]["inputSchema"]["required"] == ["prompt", "memory", "name"]
         assert {"home", "model", "memory", "memory_workspace", "compact_limit"} <= set(tools["codex_start"]["inputSchema"]["properties"])
 
@@ -255,7 +257,16 @@ def test_mcp_listen_mode_makes_start_and_send_bring_back_the_report(codex):
     completes when the subagent reports, which is what wakes the agent."""
     client = McpClient("--listen")
     try:
-        client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
+        assert "returns a job ID at once" not in hello["instructions"]
+        assert "--listen" in hello["instructions"] and "codex_status" in hello["instructions"]
+        tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
+        assert "return immediately" not in tools["codex_start"]["description"]
+        assert "stay open until it reports" in tools["codex_start"]["description"]
+        assert "codex_status" in tools["codex_start"]["description"]
+        assert "returns with the subagent's next report" in tools["codex_send"]["description"]
+        assert "Rarely needed in --listen mode" in tools["codex_wait"]["description"]
+        assert "while codex_start is still running" in tools["codex_status"]["inputSchema"]["properties"]["job"]["description"]
         began = time.monotonic()
         text, failed = client.tool("codex_start", prompt="SLOW NOTIFY:which branch?", memory="none", name="asker")
         assert not failed and time.monotonic() - began > 0.3

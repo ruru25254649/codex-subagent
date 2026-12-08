@@ -1,7 +1,8 @@
 """MCP binding of the common interface (stdio, newline-delimited JSON-RPC 2.0).
 
 Tools mirror the CLI commands. A tool call that waits runs on its own thread,
-so the server keeps answering while `codex_wait` blocks.
+so the server keeps answering while `codex_wait` (or `codex_start`/`codex_send`
+under `--listen`) blocks.
 """
 from __future__ import annotations
 
@@ -26,111 +27,161 @@ INSTRUCTIONS = (
     "a job: it steers a running turn, or starts the next turn of the same thread."
 )
 
+LISTEN_INSTRUCTIONS = (
+    "Run Codex as a subagent. This server runs in --listen mode for hosts that run tool calls in the "
+    "background: codex_start starts the subagent and stays open until it pushes an update (a question, "
+    "progress, or its final answer), so the call runs for as long as the subagent works—do not treat a "
+    "long-running call as stuck or cancel it; inspect progress anytime with codex_status or codex_events "
+    "using the job's name. codex_send steers a running turn or starts the next turn and likewise stays "
+    "open for the next report when no other call is already listening on the job. codex_wait is rarely "
+    "needed (only to listen again without sending a message)."
+)
+
+
+def instructions(listen: bool = False) -> str:
+    return LISTEN_INSTRUCTIONS if listen else INSTRUCTIONS
+
 
 def _schema(properties: dict, required: tuple[str, ...] = ()) -> dict:
     return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
 
 
-_JOB = {"type": "string", "description": "The job's name, or its ID from codex_start, e.g. cx-1a2b3c4d."}
-
-TOOLS = [
-    {
-        "name": "codex_start",
+def tools(listen: bool = False) -> list[dict]:
+    job_arg = {
+        "type": "string",
         "description": (
+            "The job's name (use this while codex_start is still running in the background), or its ID, e.g. cx-1a2b3c4d."
+            if listen
+            else "The job's name, or its ID from codex_start, e.g. cx-1a2b3c4d."
+        ),
+    }
+    start_desc = (
+        "Start a Codex subagent on a task and stay open until it reports (a question, progress, or its "
+        "final answer). Runs in the background while the subagent works—do not treat a long-running call "
+        "as hung or cancel it; carry on with other work or end your turn and you will be woken with its "
+        "report (check progress anytime with codex_status or codex_events using its name). Write the "
+        "prompt as a complete brief: the subagent starts with no knowledge of this conversation. Choose "
+        "its memory and give it a name."
+        if listen
+        else (
             "Start a Codex subagent on a task and return immediately with its job ID. Write the prompt "
             "as a complete brief: the subagent starts with no knowledge of this conversation. Choose its "
             "memory. Give it a name; the name works wherever a job is asked for."
-        ),
-        "inputSchema": _schema({
-            "prompt": {"type": "string", "description": "The task, self-contained."},
-            "home": {"type": "string", "description": "Codex home (account and config). `ABC` or `codex-ABC` means ~/.codex-ABC. Default: ~/.codex. See codex_homes."},
-            "model": {"type": "string", "description": "Model ID from codex_models. Default: the home's configured model."},
-            "effort": {"type": "string", "description": "Reasoning effort the model supports, e.g. low, medium, high."},
-            "memory": {"type": "string", "description": (
-                "The subagent's workspace memory: `inherit` (yours), `none`, or a memory profile from "
-                "codex_memory_profiles. Pick what fits its task.")},
-            "memory_workspace": {"type": "string", "description": "Directory whose memory store to use. Default: yours, else found from cwd."},
-            "memory_mode": {"type": "string", "enum": ["mainline", "readonly"]},
-            "compact_limit": {"type": ["integer", "string"], "description": "Auto-compact threshold in tokens, e.g. 400000 or \"400k\". Default: the home's setting."},
-            "cwd": {"type": "string", "description": "Working directory of the subagent. Default: this server's directory."},
-            "sandbox": {"type": "string", "enum": list(api.SANDBOXES), "description": "Default: the home's setting."},
-            "approval_policy": {"type": "string", "enum": list(api.APPROVAL_POLICIES), "description": "Default: the home's setting."},
-            "approvals": {"type": "string", "enum": ["decline", "ask"], "description": "When Codex asks for approval: decline (default) or push the request to you (answer with codex_answer)."},
-            "instructions": {"type": "string", "description": "Extra developer instructions for the subagent."},
-            "name": {"type": "string", "description": "A short name for the subagent, e.g. reviewer. Usable in place of the job ID."},
-            "config": {"type": "object", "description": "Other Codex config overrides for this thread."},
-            "turn_timeout": {"type": "number", "description": "Interrupt a turn after this many seconds. Default: no limit."},
-        }, ("prompt", "memory", "name")),
-    },
-    {
-        "name": "codex_wait",
-        "description": (
+        )
+    )
+    wait_desc = (
+        "Listen for a subagent's next pushed update without sending it a message. Rarely needed in --listen "
+        "mode because codex_start and codex_send already stay open and return the subagent's next report; "
+        "use only if a subagent is still working after an interim update and you have nothing to send with "
+        "codex_send."
+        if listen
+        else (
             "Wait until a subagent pushes an update (progress, a question, a finished turn with its final "
             "answer) or no job is working any more. Returns each update once. With no job, listens to every "
             "job this session started. Call again while jobs are still working."
-        ),
-        "inputSchema": _schema({
-            "job": _JOB,
-            "timeout_seconds": {"type": "number", "description": f"Default {WAIT_DEFAULT:.0f}. Up to {WAIT_MAX:.0f} where the host runs this tool in the background."},
-        }),
-    },
-    {
-        "name": "codex_send",
-        "description": (
+        )
+    )
+    send_desc = (
+        "Send a job another message. If its turn is running the message steers it (use this to answer "
+        "a question it pushed); otherwise it starts the next turn in the same Codex thread, with its "
+        "context intact. When no other call is already listening on the job, stays open in the background "
+        "and returns with the subagent's next report—do not cancel it while the subagent is working."
+        if listen
+        else (
             "Send a job another message. If its turn is running the message steers it (use this to answer "
             "a question it pushed); otherwise it starts the next turn in the same Codex thread, with its "
             "context intact."
-        ),
-        "inputSchema": _schema({
-            "job": _JOB, "prompt": {"type": "string"},
-            "queue": {"type": "boolean", "description": "Run after the current turn instead of steering it."},
-        }, ("job", "prompt")),
-    },
-    {
-        "name": "codex_status",
-        "description": "Status, model, context usage and unread updates of one job, or of every job this session started.",
-        "inputSchema": _schema({"job": _JOB}),
-    },
-    {
-        "name": "codex_result",
-        "description": "The full final answer of a job's finished turn (the latest by default).",
-        "inputSchema": _schema({"job": _JOB, "turn": {"type": "integer"}}, ("job",)),
-    },
-    {
-        "name": "codex_events",
-        "description": "A job's journal: messages, commands it ran, file changes, compactions. For checking on a long job.",
-        "inputSchema": _schema({"job": _JOB, "after": {"type": "integer", "description": "Only events after this number."}}, ("job",)),
-    },
-    {
-        "name": "codex_cancel",
-        "description": "Interrupt a job's running turn. The job stays usable; codex_send continues it.",
-        "inputSchema": _schema({"job": _JOB}, ("job",)),
-    },
-    {
-        "name": "codex_answer",
-        "description": "Answer an approval request or question a job pushed (jobs started with approvals=ask).",
-        "inputSchema": _schema({
-            "job": _JOB, "request": {"type": "string", "description": "Request ID from the pushed update, e.g. r1."},
-            "decision": {"type": "string", "enum": ["accept", "acceptForSession", "decline", "cancel"]},
-            "text": {"type": "string", "description": "The answer, when the request is a question."},
-        }, ("job", "request")),
-    },
-    {
-        "name": "codex_homes",
-        "description": "Codex homes on this machine (each is a separate account and configuration).",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "codex_models",
-        "description": "Models and reasoning efforts a Codex home offers.",
-        "inputSchema": _schema({"home": {"type": "string"}}),
-    },
-    {
-        "name": "codex_memory_profiles",
-        "description": "The memory a subagent can be given here: inherit, none, or a profile of the workspace's store.",
-        "inputSchema": _schema({"cwd": {"type": "string"}, "memory_workspace": {"type": "string"}}),
-    },
-]
+        )
+    )
+    return [
+        {
+            "name": "codex_start",
+            "description": start_desc,
+            "inputSchema": _schema({
+                "prompt": {"type": "string", "description": "The task, self-contained."},
+                "home": {"type": "string", "description": "Codex home (account and config). `ABC` or `codex-ABC` means ~/.codex-ABC. Default: ~/.codex. See codex_homes."},
+                "model": {"type": "string", "description": "Model ID from codex_models. Default: the home's configured model."},
+                "effort": {"type": "string", "description": "Reasoning effort the model supports, e.g. low, medium, high."},
+                "memory": {"type": "string", "description": (
+                    "The subagent's workspace memory: `inherit` (yours), `none`, or a memory profile from "
+                    "codex_memory_profiles. Pick what fits its task.")},
+                "memory_workspace": {"type": "string", "description": "Directory whose memory store to use. Default: yours, else found from cwd."},
+                "memory_mode": {"type": "string", "enum": ["mainline", "readonly"]},
+                "compact_limit": {"type": ["integer", "string"], "description": "Auto-compact threshold in tokens, e.g. 400000 or \"400k\". Default: the home's setting."},
+                "cwd": {"type": "string", "description": "Working directory of the subagent. Default: this server's directory."},
+                "sandbox": {"type": "string", "enum": list(api.SANDBOXES), "description": "Default: the home's setting."},
+                "approval_policy": {"type": "string", "enum": list(api.APPROVAL_POLICIES), "description": "Default: the home's setting."},
+                "approvals": {"type": "string", "enum": ["decline", "ask"], "description": "When Codex asks for approval: decline (default) or push the request to you (answer with codex_answer)."},
+                "instructions": {"type": "string", "description": "Extra developer instructions for the subagent."},
+                "name": {"type": "string", "description": "A short name for the subagent, e.g. reviewer. Usable in place of the job ID."},
+                "config": {"type": "object", "description": "Other Codex config overrides for this thread."},
+                "turn_timeout": {"type": "number", "description": "Interrupt a turn after this many seconds. Default: no limit."},
+            }, ("prompt", "memory", "name")),
+        },
+        {
+            "name": "codex_wait",
+            "description": wait_desc,
+            "inputSchema": _schema({
+                "job": job_arg,
+                "timeout_seconds": {"type": "number", "description": f"Default {WAIT_DEFAULT:.0f}. Up to {WAIT_MAX:.0f} where the host runs this tool in the background."},
+            }),
+        },
+        {
+            "name": "codex_send",
+            "description": send_desc,
+            "inputSchema": _schema({
+                "job": job_arg, "prompt": {"type": "string"},
+                "queue": {"type": "boolean", "description": "Run after the current turn instead of steering it."},
+            }, ("job", "prompt")),
+        },
+        {
+            "name": "codex_status",
+            "description": "Status, model, context usage and unread updates of one job, or of every job this session started.",
+            "inputSchema": _schema({"job": job_arg}),
+        },
+        {
+            "name": "codex_result",
+            "description": "The full final answer of a job's finished turn (the latest by default).",
+            "inputSchema": _schema({"job": job_arg, "turn": {"type": "integer"}}, ("job",)),
+        },
+        {
+            "name": "codex_events",
+            "description": "A job's journal: messages, commands it ran, file changes, compactions. For checking on a long job.",
+            "inputSchema": _schema({"job": job_arg, "after": {"type": "integer", "description": "Only events after this number."}}, ("job",)),
+        },
+        {
+            "name": "codex_cancel",
+            "description": "Interrupt a job's running turn. The job stays usable; codex_send continues it.",
+            "inputSchema": _schema({"job": job_arg}, ("job",)),
+        },
+        {
+            "name": "codex_answer",
+            "description": "Answer an approval request or question a job pushed (jobs started with approvals=ask).",
+            "inputSchema": _schema({
+                "job": job_arg, "request": {"type": "string", "description": "Request ID from the pushed update, e.g. r1."},
+                "decision": {"type": "string", "enum": ["accept", "acceptForSession", "decline", "cancel"]},
+                "text": {"type": "string", "description": "The answer, when the request is a question."},
+            }, ("job", "request")),
+        },
+        {
+            "name": "codex_homes",
+            "description": "Codex homes on this machine (each is a separate account and configuration).",
+            "inputSchema": _schema({}),
+        },
+        {
+            "name": "codex_models",
+            "description": "Models and reasoning efforts a Codex home offers.",
+            "inputSchema": _schema({"home": {"type": "string"}}),
+        },
+        {
+            "name": "codex_memory_profiles",
+            "description": "The memory a subagent can be given here: inherit, none, or a profile of the workspace's store.",
+            "inputSchema": _schema({"cwd": {"type": "string"}, "memory_workspace": {"type": "string"}}),
+        },
+    ]
+
+
+TOOLS = tools(False)
 
 
 class Server:
@@ -272,12 +323,12 @@ class Server:
                     "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "codex-subagent", "version": __version__},
-                    "instructions": INSTRUCTIONS,
+                    "instructions": instructions(self.listen),
                 }})
             elif method == "ping":
                 self.write({"jsonrpc": "2.0", "id": request_id, "result": {}})
             elif method == "tools/list":
-                self.write({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
+                self.write({"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools(self.listen)}})
             elif method == "tools/call":
                 threading.Thread(target=self.handle_call, args=(request_id, params), daemon=True).start()
             else:
