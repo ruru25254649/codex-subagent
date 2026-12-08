@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""A scriptable stand-in for the `agy` CLI: `agy acp`, `agy models` and `agy plugin list`.
+
+`agy acp` speaks the subset of the Agent Client Protocol agy-subagent uses and records every
+message it receives in $FAKE_AGY_LOG. Sessions are kept in $FAKE_AGY_SESSIONS so a new process
+can resume them. The prompt text selects behaviour:
+
+    NOTIFY:<text>   start the session's MCP servers and call notify_parent before answering
+    APPROVAL        ask for permission and report the outcome
+    SLOW            keep the turn open until it is steered or cancelled
+    HANG            keep the turn open and ignore a cancel
+    CRASH           exit in the middle of the turn
+    MEMORY          answer with the memory environment agy was started with
+    TOOLS           say something, run a tool, then give the final answer
+
+With MEM_AGY_HOOKS=1 and MEM_PROFILE set, the first prompt writes the transcript header that
+memory-framework's PreInvocation hook would have injected (unless FAKE_AGY_NO_INJECT is set).
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+LOG = os.environ.get("FAKE_AGY_LOG")
+SESSIONS = Path(os.environ.get("FAKE_AGY_SESSIONS", "/nonexistent"))
+MODELS = ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"]
+out_lock = threading.Lock()
+state = {"session": None, "turn": None, "next": 1000, "replies": {}, "servers": [], "config": {}}
+
+
+def log(entry):
+    if LOG:
+        with open(LOG, "a") as handle:
+            handle.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    with out_lock:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        sys.stdout.flush()
+
+
+def ask(method, params):
+    state["next"] += 1
+    request_id = state["next"]
+    event = threading.Event()
+    state["replies"][request_id] = [event, None]
+    send({"id": request_id, "method": method, "params": params})
+    event.wait(20)
+    return state["replies"].pop(request_id)[1]
+
+
+def update(session_update, **data):
+    send({"method": "session/update", "params": {"sessionId": state["session"], "update": {"sessionUpdate": session_update, **data}}})
+
+
+def say(text):
+    for start in range(0, len(text), 7):
+        update("agent_message_chunk", content={"type": "text", "text": text[start:start + 7]})
+
+
+def config_options():
+    current = state["config"]
+    return [
+        {"id": "model", "type": "select", "currentValue": current.get("model", "gemini-4-neon"),
+         "options": [{"value": m, "name": m} for m in MODELS]},
+        {"id": "thought_level", "type": "select", "currentValue": current.get("thought_level", "medium"),
+         "options": [{"value": v, "name": v} for v in ("low", "medium", "high", "xhigh")]},
+        {"id": "mode", "type": "select", "currentValue": current.get("mode", "default"),
+         "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "auto", "plan")]},
+    ]
+
+
+def session_file(session):
+    return SESSIONS / f"{session}.json"
+
+
+def save():
+    SESSIONS.mkdir(parents=True, exist_ok=True)
+    session_file(state["session"]).write_text(json.dumps({"history": state["history"], "config": state["config"]}))
+
+
+def call_notify(text):
+    """Run the session's MCP server the way agy does and call notify_parent on it."""
+    server = state["servers"][0]
+    environment = dict(os.environ)
+    environment.update({item["name"]: item["value"] for item in server.get("env") or []})
+    process = subprocess.Popen([server["command"], *server.get("args", [])], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True, env=environment)
+    answers = []
+    for message in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "notify_parent", "arguments": {
+            "message": text, "kind": "question" if "?" in text else "progress"}}},
+    ):
+        process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+        if "id" in message:
+            answers.append(json.loads(process.stdout.readline()))
+    process.stdin.close()
+    process.wait(10)
+    log({"mcp_tools": [tool["name"] for tool in answers[1]["result"]["tools"]], "mcp_reply": answers[2]["result"]})
+
+
+def write_transcript():
+    path = Path.home() / ".gemini/antigravity-cli/brain" / state["session"] / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "user", "content": state["history"][0]}]
+    if os.environ.get("MEM_AGY_HOOKS") == "1" and os.environ.get("MEM_PROFILE") and not os.environ.get("FAKE_AGY_NO_INJECT"):
+        lines.insert(0, {"type": "system", "content": f"# Workspace memory - profile `{os.environ['MEM_PROFILE']}`"})
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+def run_turn(turn):
+    prompt = turn["prompt"]
+    state["history"].append(prompt)
+    save()
+    if len(state["history"]) == 1:
+        write_transcript()
+    update("usage_update", used=1200 * len(state["history"]), size=1000000)
+    final = f"echo: {prompt}"
+    stop = "end_turn"
+    if prompt == "/compact":
+        final = "compacted"
+    if "NOTIFY:" in prompt:
+        call_notify(prompt.split("NOTIFY:", 1)[1].splitlines()[0].strip())
+    if "TOOLS" in prompt:
+        say("Let me look.")
+        update("tool_call", toolCallId="t1", title="list_dir /work", kind="read", status="pending")
+        update("tool_call_update", toolCallId="t1", status="completed")
+    if "APPROVAL" in prompt:
+        reply = ask("session/request_permission", {"sessionId": state["session"], "toolCall": {
+            "toolCallId": "t2", "title": "run_command rm -rf build", "rawInput": {"CommandLine": "rm -rf build"}},
+            "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                        {"optionId": "no", "name": "Reject", "kind": "reject_once"}]})
+        final = f"approval outcome: {json.dumps(reply['result']['outcome'], sort_keys=True)}"
+    if "MEMORY" in prompt:
+        final = "memory: " + json.dumps({k: os.environ.get(k) for k in (
+            "MEM_PROFILE", "MEM_WORKSPACE", "MEM_MODE", "MEM_AGY_HOOKS", "MEM_EXPLICIT_PROFILE", "MEM_SESSION_ID",
+            "MEMORY_FRAMEWORK_ROOT", "CLAUDE_CODE_SESSION_ID")}, sort_keys=True)
+    if "CRASH" in prompt:
+        os._exit(3)
+    if "HANG" in prompt:
+        time.sleep(60)
+    if "SLOW" in prompt:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not turn["steered"] and not turn["cancelled"]:
+            time.sleep(0.05)
+        if turn["steered"]:
+            final = "steered: " + " | ".join(turn["steered"])
+    if turn["cancelled"]:
+        stop = "cancelled"
+        final = "partial"
+    say(final)
+    state["turn"] = None
+    send({"id": turn["request"], "result": {"stopReason": stop, "usage": {
+        "inputTokens": 100, "outputTokens": 20, "thoughtTokens": 5, "cachedReadTokens": 50, "totalTokens": 125}}})
+
+
+def handle(message):
+    method, params, request_id = message.get("method"), message.get("params") or {}, message.get("id")
+    if method is None:
+        entry = state["replies"].get(request_id)
+        if entry:
+            entry[1] = message
+            entry[0].set()
+        return
+    log(message)
+    if method == "initialize":
+        send({"id": request_id, "result": {"protocolVersion": 1, "agentCapabilities": {
+            "loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}, "close": {}}}}})
+    elif method in ("session/new", "session/resume", "session/load"):
+        if method == "session/new":
+            state["session"] = f"s{os.getpid()}{int(time.time() * 1000) % 100000}"
+            state["history"] = []
+        else:
+            path = session_file(params["sessionId"])
+            if not path.exists():
+                send({"id": request_id, "error": {"code": -32002, "message": "session not found"}})
+                return
+            saved = json.loads(path.read_text())
+            state["session"], state["history"], state["config"] = params["sessionId"], saved["history"], saved["config"]
+            if method == "session/load":
+                for old in state["history"]:
+                    update("user_message_chunk", content={"type": "text", "text": old})
+                    update("agent_message_chunk", content={"type": "text", "text": "old answer"})
+        state["servers"] = params.get("mcpServers") or []
+        log({"env": {k: v for k, v in os.environ.items() if k.startswith(("MEM_", "MEMORY_", "CLAUDE_CODE", "AGY_SUBAGENT_P"))}})
+        result = {"configOptions": config_options()}
+        if method == "session/new":
+            result["sessionId"] = state["session"]
+            save()
+        send({"id": request_id, "result": result})
+    elif method == "session/set_config_option":
+        state["config"][params["configId"]] = params["value"]
+        save()
+        send({"id": request_id, "result": {"configOptions": config_options()}})
+    elif method == "session/prompt":
+        text = "".join(block.get("text", "") for block in params.get("prompt") or [])
+        turn = state["turn"]
+        if turn is not None:
+            # agy folds a prompt sent during a turn into it: the earlier request ends at once.
+            send({"id": turn["request"], "result": {"stopReason": "end_turn"}})
+            turn["request"] = request_id
+            turn["steered"].append(text)
+            return
+        turn = {"request": request_id, "prompt": text, "steered": [], "cancelled": False}
+        state["turn"] = turn
+        threading.Thread(target=run_turn, args=(turn,), daemon=True).start()
+    elif method == "session/cancel":
+        if state["turn"] is not None:
+            state["turn"]["cancelled"] = True
+    elif request_id is not None:
+        send({"id": request_id, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+
+def acp():
+    for raw in sys.stdin:
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            continue
+        handle(message)
+    return 0
+
+
+def main():
+    command = sys.argv[1:2]
+    if command == ["acp"]:
+        return acp()
+    if command == ["models"]:
+        for model in MODELS:
+            for level in ("low", "high"):
+                print(f"{model}-{level}\t{model.title()} ({level.title()})")
+        return 0
+    if sys.argv[1:3] == ["plugin", "list"]:
+        print("Installed plugins:")
+        state_word = os.environ.get("FAKE_AGY_MEM_PLUGIN")
+        if state_word:
+            print(f"- mem-v4 ({state_word}, 4.0.0)\n    Source:     local")
+        print("- other (enabled, 1.0.0)")
+        return 0
+    print(f"fake agy: unsupported {sys.argv[1:]}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
