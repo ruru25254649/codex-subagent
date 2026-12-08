@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from codex_subagent import api, fmt, hostpush, store
+from codex_subagent import api, fmt, hostpush, mcp, store
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CLI = REPOSITORY / "bin" / "codex-subagent"
@@ -225,10 +225,11 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
     try:
         hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
         assert hello["serverInfo"]["name"] == "codex-subagent" and hello["protocolVersion"] == "2025-06-18"
-        assert "returns a job ID at once" in hello["instructions"]
-        tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
+        assert hello["instructions"] == mcp.INSTRUCTIONS
+        listed = client.request("tools/list")["result"]["tools"]
+        assert listed == json.loads(json.dumps(mcp.TOOLS))
+        tools = {tool["name"]: tool for tool in listed}
         assert {"codex_start", "codex_wait", "codex_send", "codex_status", "codex_result", "codex_cancel"} <= set(tools)
-        assert "return immediately with its job ID" in tools["codex_start"]["description"]
         assert tools["codex_start"]["inputSchema"]["required"] == ["prompt", "memory", "name"]
         assert {"home", "model", "memory", "memory_workspace", "compact_limit"} <= set(tools["codex_start"]["inputSchema"]["properties"])
 
@@ -252,21 +253,29 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
         client.close()
 
 
+def strip_descriptions(value):
+    if isinstance(value, dict):
+        return {key: strip_descriptions(item) for key, item in value.items() if key != "description"}
+    if isinstance(value, list):
+        return [strip_descriptions(item) for item in value]
+    return value
+
+
 def test_mcp_listen_mode_makes_start_and_send_bring_back_the_report(codex):
     """For a host that runs tool calls in the background: the call that starts or messages a subagent
     completes when the subagent reports, which is what wakes the agent."""
     client = McpClient("--listen")
     try:
         hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
-        assert "returns a job ID at once" not in hello["instructions"]
-        assert "--listen" in hello["instructions"] and "codex_status" in hello["instructions"]
-        tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
-        assert "return immediately" not in tools["codex_start"]["description"]
-        assert "stay open until it reports" in tools["codex_start"]["description"]
-        assert "codex_status" in tools["codex_start"]["description"]
-        assert "returns with the subagent's next report" in tools["codex_send"]["description"]
-        assert "Rarely needed in --listen mode" in tools["codex_wait"]["description"]
-        assert "while codex_start is still running" in tools["codex_status"]["inputSchema"]["properties"]["job"]["description"]
+        assert hello["instructions"] == mcp.LISTEN_INSTRUCTIONS
+        listed = client.request("tools/list")["result"]["tools"]
+        # The same tools and schemas; only what the waiting calls say about themselves differs.
+        assert strip_descriptions(listed) == strip_descriptions(mcp.TOOLS)
+        changed = {new["name"] for new, old in zip(listed, mcp.TOOLS) if new["description"] != old["description"]}
+        assert changed == set(mcp.LISTEN_DESCRIPTIONS) == {"codex_start", "codex_send", "codex_wait"}
+        assert "immediately" not in " ".join(tool["description"] for tool in listed)
+        assert all(tool["inputSchema"]["properties"]["job"]["description"] == mcp.LISTEN_JOB
+                   for tool in listed if "job" in tool["inputSchema"]["properties"])
         began = time.monotonic()
         text, failed = client.tool("codex_start", prompt="SLOW NOTIFY:which branch?", memory="none", name="asker")
         assert not failed and time.monotonic() - began > 0.3
