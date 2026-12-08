@@ -1,52 +1,9 @@
-"""Plain-text rendering of results, shared by the CLI and the MCP server."""
+"""Plain-text rendering of results: the shared texts, and agy's model list."""
 from __future__ import annotations
 
+from subagent_core.fmt import job_text, profiles_text, wait_text
 
-def job_text(view: dict) -> str:
-    name = f" \"{view['name']}\"" if view.get("name") else ""
-    effective = view.get("effective") or {}
-    details = []
-    if effective.get("model"):
-        details.append(f"model {effective['model']}" + (f" ({effective['effort']})" if effective.get("effort") else ""))
-    if effective.get("mode"):
-        details.append(f"mode {effective['mode']}")
-    details.append(f"memory {view.get('memory') or 'none'}")
-    usage = view.get("usage") or {}
-    if usage.get("context_tokens"):
-        window = f"/{usage['context_window']}" if usage.get("context_window") else ""
-        details.append(f"context {usage['context_tokens']}{window} tokens")
-    details.append(f"turns {view.get('turns', 0)}")
-    lines = [f"{view['job']}{name}: {view['status']} - " + ", ".join(details)]
-    if view.get("error"):
-        lines.append(f"  error: {view['error']}")
-    if view.get("undelivered_pushes"):
-        lines.append(f"  {view['undelivered_pushes']} update(s) not read yet")
-    for key in ("note", "delivery"):
-        if view.get(key):
-            lines.append(f"  {view[key]}")
-    return "\n".join(lines)
-
-
-def wait_text(value: dict) -> str:
-    lines = [value["text"]] if value.get("text") else []
-    lines += [job_text(view) for view in value.get("jobs") or []]
-    working = value.get("working") or []
-    if value.get("reason") == "timeout":
-        lines.append("Timed out with jobs still working: " + ", ".join(working) + ". Wait again to keep listening.")
-    elif working:
-        lines.append("Still working: " + ", ".join(working) + ". Wait again to hear the next update.")
-    return "\n".join(lines)
-
-
-def profiles_text(value: dict) -> str:
-    lines = [f"Memory store {value.get('store')} in {value.get('workspace')}:"]
-    own = value.get("inherit")
-    lines.append("- inherit: your own memory" + (f" (profile {own})" if own else " (you have none: not started by mclaude/mcodex/magy)"))
-    lines.append("- none: no workspace memory")
-    for profile in value.get("profiles") or []:
-        if profile["id"] != "none":
-            lines.append(f"- {profile['id']}: {profile['title']}")
-    return "\n".join(lines)
+__all__ = ["job_text", "models_text", "profiles_text", "wait_text"]
 
 
 def models_text(value: dict) -> str:

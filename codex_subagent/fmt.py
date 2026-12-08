@@ -1,50 +1,21 @@
-"""Plain-text rendering of results, shared by the CLI and the MCP server."""
+"""Plain-text rendering of results: the shared texts, and Codex's model and home lists."""
 from __future__ import annotations
 
+from subagent_core.fmt import job_text, profiles_text, wait_text
 
-def job_text(view: dict) -> str:
-    name = f" \"{view['name']}\"" if view.get("name") else ""
-    effective = view.get("effective") or {}
-    details = [f"home {view.get('home')}"]
-    if effective.get("model"):
-        details.append(f"model {effective['model']}" + (f" ({effective['effort']})" if effective.get("effort") else ""))
-    if view.get("memory"):
-        details.append(f"memory {view['memory']}")
-    if effective.get("compact_limit"):
-        details.append(f"auto-compact at {effective['compact_limit']} tokens")
-    usage = view.get("usage") or {}
-    if usage.get("context_tokens"):
-        window = f"/{usage['context_window']}" if usage.get("context_window") else ""
-        details.append(f"context {usage['context_tokens']}{window} tokens")
-    details.append(f"turns {view.get('turns', 0)}")
-    lines = [f"{view['job']}{name}: {view['status']} - " + ", ".join(details)]
-    if view.get("error"):
-        lines.append(f"  error: {view['error']}")
-    if view.get("undelivered_pushes"):
-        lines.append(f"  {view['undelivered_pushes']} update(s) not read yet")
-    for key in ("note", "delivery"):
-        if view.get(key):
-            lines.append(f"  {view[key]}")
-    return "\n".join(lines)
+__all__ = ["homes_text", "job_text", "models_text", "profiles_text", "wait_text"]
 
 
-def wait_text(value: dict) -> str:
-    lines = [value["text"]] if value.get("text") else []
-    lines += [job_text(view) for view in value.get("jobs") or []]
-    working = value.get("working") or []
-    if value.get("reason") == "timeout":
-        lines.append("Timed out with jobs still working: " + ", ".join(working) + ". Wait again to keep listening.")
-    elif working:
-        lines.append("Still working: " + ", ".join(working) + ". Wait again to hear the next update.")
-    return "\n".join(lines)
+def models_text(value: dict) -> str:
+    return "\n".join(
+        f"{m['model']}{' (default)' if m['default'] else ''}: efforts {', '.join(str(e) for e in m['efforts'])}"
+        for m in value["models"] if not m["hidden"]
+    )
 
 
-def profiles_text(value: dict) -> str:
-    lines = [f"Memory store {value.get('store')} in {value.get('workspace')}:"]
-    own = value.get("inherit")
-    lines.append("- inherit: your own memory" + (f" (profile {own})" if own else " (you have none: not started by mclaude/mcodex/magy)"))
-    lines.append("- none: no workspace memory")
-    for profile in value.get("profiles") or []:
-        if profile["id"] != "none":
-            lines.append(f"- {profile['id']}: {profile['title']}")
+def homes_text(value: dict) -> str:
+    lines = []
+    for home in value["homes"]:
+        flags = [flag for flag, on in (("default", home["is_default"]), ("logged in", home["logged_in"])) if on]
+        lines.append(f"{home['name']}: {home['path']}" + (f" ({', '.join(flags)})" if flags else " (not logged in)"))
     return "\n".join(lines)
