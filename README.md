@@ -43,8 +43,8 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 
 | Operation | CLI | MCP tool | What it does |
 |---|---|---|---|
-| start | `start --name N PROMPT [options]` | `codex_start` | Start a subagent; returns at once. Its reports reach the parent by themselves |
-| send | `send JOB PROMPT [--queue]` | `codex_send` | Steer the running turn, or start the next turn of the same thread |
+| start | `start --name N PROMPT [options]` | `codex_start` | Start a subagent; returns at once (or, under `mcp --listen`, stays open in the background until it reports) |
+| send | `send JOB PROMPT [--queue]` | `codex_send` | Steer the running turn, or start the next turn of the same thread (under `mcp --listen`, stays open until the next report when nothing else is listening) |
 | wait | `wait [JOB] [--timeout S]` | `codex_wait` | Optional: block until the next push, or until no job is working |
 | inbox | `inbox [JOB] [--peek]` | | Unread pushes, without waiting |
 | status / list | `status JOB`, `list [--all]` | `codex_status` | State, model, context usage, unread pushes |
