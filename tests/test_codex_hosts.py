@@ -152,7 +152,7 @@ def test_agy_stop_hook_yields_when_another_channel_delivers(codex):
 
 
 def test_claude_plugin_registers_the_stop_hook_as_a_background_waker():
-    hooks = json.loads((REPOSITORY / "plugins/claude-code/hooks/hooks.json").read_text())["hooks"]
+    hooks = json.loads((REPOSITORY / "plugins/codex-subagent/hooks/hooks.json").read_text())["hooks"]
     (stop,) = hooks["Stop"][0]["hooks"]
     assert stop["asyncRewake"] is True and stop["timeout"] >= 86400
     assert all("asyncRewake" not in entry["hooks"][0] for event, entry in
@@ -160,9 +160,9 @@ def test_claude_plugin_registers_the_stop_hook_as_a_background_waker():
 
 
 @pytest.mark.parametrize("plugin,event,expected", [
-    ("plugins/agy/hook.sh", "PreInvocation", "{}\n"),
-    ("plugins/agy/hook.sh", "Stop", '{"decision":"stop"}\n'),
-    ("plugins/claude-code/hooks/hook.sh", "Stop", ""),
+    ("plugins/codex-subagent-agy/hook.sh", "PreInvocation", "{}\n"),
+    ("plugins/codex-subagent-agy/hook.sh", "Stop", '{"decision":"stop"}\n'),
+    ("plugins/codex-subagent/hooks/hook.sh", "Stop", ""),
 ])
 def test_plugin_shims_are_silent_without_jobs_or_without_the_cli(codex, tmp_path, plugin, event, expected):
     environment = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-state"), CODEX_SUBAGENT_BIN=str(CLI))
@@ -179,18 +179,18 @@ def test_plugin_shim_reaches_the_hook_through_the_cli(codex):
     view = api.start("ready", memory_choice="none", parent="session-9")
     codex.settle(view["job"])
     environment = dict(os.environ, CODEX_SUBAGENT_BIN=str(CLI))
-    done = subprocess.run(["sh", str(REPOSITORY / "plugins/claude-code/hooks/hook.sh"), "PostToolUse"],
+    done = subprocess.run(["sh", str(REPOSITORY / "plugins/codex-subagent/hooks/hook.sh"), "PostToolUse"],
                           input=json.dumps({"session_id": "session-9"}), env=environment, capture_output=True, text=True)
     assert "echo: ready" in json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
 def test_plugin_manifests_are_consistent():
-    agy = json.loads((REPOSITORY / "plugins/agy/plugin.json").read_text())
-    claude = json.loads((REPOSITORY / "plugins/claude-code/.claude-plugin/plugin.json").read_text())
+    agy = json.loads((REPOSITORY / "plugins/codex-subagent-agy/plugin.json").read_text())
+    claude = json.loads((REPOSITORY / "plugins/codex-subagent/.claude-plugin/plugin.json").read_text())
     assert agy["name"] == claude["name"] == "codex-subagent" and agy["version"] == claude["version"]
-    hooks = json.loads((REPOSITORY / "plugins/agy/hooks.json").read_text())["codex-subagent"]
+    hooks = json.loads((REPOSITORY / "plugins/codex-subagent-agy/hooks.json").read_text())["codex-subagent"]
     assert set(hooks) == {"PreInvocation", "PostToolUse", "Stop"}  # No PreToolUse: it could deny tools on failure.
-    server = json.loads((REPOSITORY / "plugins/agy/mcp_config.json").read_text())["mcpServers"]["codex"]
+    server = json.loads((REPOSITORY / "plugins/codex-subagent-agy/mcp_config.json").read_text())["mcpServers"]["codex"]
     assert server["tools"]["codex_wait"]["background"] == "always"
 
 

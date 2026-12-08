@@ -158,9 +158,10 @@ def test_plugin_manifests_are_consistent():
     claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
     codex = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
     market = json.loads((REPOSITORY / ".claude-plugin/marketplace.json").read_text())
-    assert claude["name"] == codex["name"] == market["plugins"][0]["name"] == "agy-subagent"
+    entry = {plugin["name"]: plugin for plugin in market["plugins"]}["agy-subagent"]
+    assert claude["name"] == codex["name"] == entry["name"] == "agy-subagent"
     assert claude["version"] == codex["version"]
-    assert (REPOSITORY / market["plugins"][0]["source"]).resolve() == PLUGIN
+    assert (REPOSITORY / entry["source"]).resolve() == PLUGIN
     for key in ("hooks", "mcpServers", "skills"):
         assert (PLUGIN / codex[key]).exists(), key
     server = json.loads((PLUGIN / codex["mcpServers"]).read_text())["mcpServers"]["agy-subagent"]

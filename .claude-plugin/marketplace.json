@@ -1,13 +1,18 @@
 {
-  "name": "codex-subagent",
+  "name": "subagents",
   "owner": {
-    "name": "codex-subagent"
+    "name": "subagents"
   },
   "plugins": [
     {
       "name": "codex-subagent",
-      "source": "./plugins/claude-code",
+      "source": "./plugins/codex-subagent",
       "description": "Delegate work to OpenAI Codex running as a background subagent, choosing its Codex home (account), model, memory and auto-compact limit, and hear what it pushes back."
+    },
+    {
+      "name": "agy-subagent",
+      "source": "./plugins/agy-subagent",
+      "description": "Delegate work to Antigravity (agy) running as a background subagent with the workspace memory you choose for it, and hear what it pushes back."
     }
   ]
 }

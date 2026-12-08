@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for memory-framework v4's `mem` CLI: `profiles --json` and `prepare --client codex --json`.
+"""A stand-in for memory-framework v4's `mem` CLI: `profiles --json` and `prepare --client codex|agy --json`.
 
 Profiles come from $FAKE_MEM_PROFILES (comma-separated); every call is logged to $FAKE_MEM_LOG.
 """
