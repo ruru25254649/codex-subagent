@@ -21,16 +21,14 @@ import time
 import traceback
 from pathlib import Path
 
+from subagent_core.worker import Stop, child_environment, clip
+
 from . import __version__, memory
 from .appserver import AppServer, AppServerError
 from .store import Job, StoreError
 
 FINAL_PUSH_LIMIT = 12000
 NOTIFY_LIMIT = 4000
-# The parent's own session, sandbox and messaging variables; a subagent (or a subagent of its own,
-# started from its shell) must not take them for its own.
-PARENT_PREFIXES = ("CLAUDE_CODE_", "CLAUDECODE", "CODEX_THREAD", "CODEX_SESSION", "CODEX_SANDBOX", "ANTIGRAVITY_")
-PARENT_VARIABLES = ("CODEX_SUBAGENT_PARENT", "CODEX_SUBAGENT_HOST", "AGY_SUBAGENT_PARENT", "AGY_SUBAGENT_HOST")
 
 NOTIFY_TOOL = {
     "type": "function",
@@ -69,19 +67,6 @@ watching this thread; every user message comes from the parent.
 """
 
 
-class Stop(Exception):
-    """Leave the main loop with a final status."""
-
-    def __init__(self, status: str, error: str | None = None):
-        super().__init__(error or status)
-        self.status = status
-        self.error = error
-
-
-def _clip(text: str, limit: int) -> tuple[str, bool]:
-    if len(text) <= limit:
-        return text, False
-    return text[:limit], True
 
 
 class Worker:
@@ -109,10 +94,7 @@ class Worker:
     # -- startup -----------------------------------------------------------------
 
     def environment(self) -> dict[str, str]:
-        environment = {
-            key: value for key, value in memory.child_environment(dict(os.environ)).items()
-            if not key.startswith(PARENT_PREFIXES) and key not in PARENT_VARIABLES
-        }
+        environment = child_environment(dict(os.environ))
         environment["CODEX_HOME"] = str(self.spec["home"])
         selection = self.spec.get("memory")
         if not isinstance(selection, dict):
@@ -293,7 +275,7 @@ class Worker:
         path = self.job.dir / "turns" / f"{self.turn_number}.md"
         path.write_text(text, encoding="utf-8")
         os.chmod(path, 0o600)
-        shown, clipped = _clip(text, FINAL_PUSH_LIMIT)
+        shown, clipped = clip(text, FINAL_PUSH_LIMIT)
         last = {
             "turn": self.turn_number, "status": status, "final_path": str(path),
             "error": error.get("message") if error else None,
@@ -381,13 +363,13 @@ class Worker:
             self.last_text = text
             if phase == "final_answer":
                 self.final_text = text
-            shown, clipped = _clip(text, NOTIFY_LIMIT)
+            shown, clipped = clip(text, NOTIFY_LIMIT)
             self.job.append_event(
                 "message", turn=self.turn_number, phase=phase, text=shown, truncated=clipped,
                 push=bool(self.spec.get("push_commentary")) and phase != "final_answer",
             )
         elif kind == "commandExecution":
-            command, _ = _clip(str(item.get("command") or ""), 400)
+            command, _ = clip(str(item.get("command") or ""), 400)
             self.job.append_event(
                 "command", turn=self.turn_number, command=command,
                 exit_code=item.get("exitCode"), status=item.get("status"),
@@ -409,7 +391,7 @@ class Worker:
                 })
                 return
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            text, clipped = _clip(str(arguments.get("message") or "").strip(), NOTIFY_LIMIT)
+            text, clipped = clip(str(arguments.get("message") or "").strip(), NOTIFY_LIMIT)
             kind = arguments.get("kind") if arguments.get("kind") in ("progress", "finding", "question") else "progress"
             if not text:
                 self.server.respond(request_id, {
@@ -445,7 +427,7 @@ class Worker:
     def approval(self, request_id: object, method: str, summary: str, refusal: dict, **extra: object) -> None:
         """Ask the parent when the job allows it; otherwise refuse so the turn can continue."""
         assert self.server is not None
-        summary, _ = _clip(summary, 1500)
+        summary, _ = clip(summary, 1500)
         if self.spec.get("approvals") != "ask":
             self.job.append_event("approval_declined", turn=self.turn_number, request=summary)
             self.server.respond(request_id, refusal)

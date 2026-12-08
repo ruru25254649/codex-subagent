@@ -18,20 +18,8 @@ standard library only.
 
 ## Install
 
-```bash
-ln -s "$PWD/bin/codex-subagent" ~/.local/bin/codex-subagent   # the CLI must be on PATH
-```
-
-Then the plugin for your host:
-
-```bash
-# Claude Code
-claude plugin marketplace add /path/to/codex-subagent
-claude plugin install codex-subagent@codex-subagent
-
-# Antigravity
-agy plugin install /path/to/codex-subagent/plugins/agy
-```
+See the [README](../README.md): put `bin/codex-subagent` on PATH, then install the plugin for
+your host (`codex-subagent@subagents` in Claude Code, `plugins/codex-subagent-agy` in agy).
 
 The plugins contain no code of their own: a skill that teaches the agent the interface, hooks
 that deliver pushes, and (agy) the MCP server entry. They call the `codex-subagent` on PATH.
@@ -44,14 +32,14 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 | Operation | CLI | MCP tool | What it does |
 |---|---|---|---|
 | start | `start --name N PROMPT [options]` | `codex_start` | Start a subagent; returns at once (or, under `mcp --listen`, stays open in the background until it reports) |
-| send | `send JOB PROMPT [--queue]` | `codex_send` | Steer the running turn, or start the next turn of the same thread (under `mcp --listen`, stays open until the next report when nothing else is listening) |
+| send | `send JOB PROMPT [--queue] [--model M] [--effort E]` | `codex_send` | Steer the running turn, or start the next turn of the same thread, switching model or effort from then on (under `mcp --listen`, stays open until the next report when nothing else is listening) |
 | wait | `wait [JOB] [--timeout S]` | `codex_wait` | Optional: block until the next push, or until no job is working |
 | inbox | `inbox [JOB] [--peek]` | | Unread pushes, without waiting |
 | status / list | `status JOB`, `list [--all]` | `codex_status` | State, model, context usage, unread pushes |
 | result | `result JOB [--turn N]` | `codex_result` | Full final answer of a turn |
 | events | `events JOB [--after N]` | `codex_events` | The job's journal: messages, commands, file changes, compactions |
-| cancel / stop | `cancel JOB`, `stop JOB` | `codex_cancel` | Interrupt the turn / end the Codex process (the thread stays resumable) |
-| answer | `answer JOB REQUEST DECISION` | `codex_answer` | Answer an approval request or question |
+| cancel / stop | `cancel JOB`, `stop JOB` | `codex_cancel`, `codex_stop` | Interrupt the turn / end the Codex process (the thread stays resumable) |
+| answer | `answer JOB REQUEST DECISION [--text T]` | `codex_answer` | Answer an approval request or question |
 | compact | `compact JOB` | | Compact an idle job's context now |
 | discovery | `homes`, `models [--home H]`, `memory-profiles` | `codex_homes`, `codex_models`, `codex_memory_profiles` | What can be selected |
 
@@ -172,9 +160,4 @@ CLI (default: on PATH; shell aliases do not apply).
 
 ## Development
 
-```bash
-python -m pytest tests          # uses tests/fake_codex.py and tests/fake_mem.py; needs pytest only
-```
-
-`tests/test_protocol.py` checks every method and field used against the installed Codex's own
-protocol schema.
+See the [README](../README.md#development).

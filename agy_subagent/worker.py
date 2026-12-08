@@ -27,6 +27,8 @@ import time
 import traceback
 from pathlib import Path
 
+from subagent_core.worker import Stop, child_environment, clip
+
 from . import __version__, memory
 from .acp import Acp, AcpError, error_text
 from .store import Job, StoreError
@@ -40,8 +42,6 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 LEVEL_ORDER = ("minimal", *EFFORTS)
 DEFAULT_MODE = "auto"
-PARENT_PREFIXES = ("CLAUDE_CODE_", "CLAUDECODE", "CODEX_THREAD", "CODEX_SESSION", "CODEX_SANDBOX", "ANTIGRAVITY_")
-PARENT_VARIABLES = ("AGY_SUBAGENT_PARENT", "AGY_SUBAGENT_HOST")
 
 SUBAGENT_NOTE = """# You are a subagent
 
@@ -65,19 +65,6 @@ STATUS_OF_STOP_REASON = {
 }
 
 
-class Stop(Exception):
-    """Leave the main loop with a final status."""
-
-    def __init__(self, status: str, error: str | None = None):
-        super().__init__(error or status)
-        self.status = status
-        self.error = error
-
-
-def _clip(text: str, limit: int) -> tuple[str, bool]:
-    if len(text) <= limit:
-        return text, False
-    return text[:limit], True
 
 
 def split_model(model: str, offered: list[str]) -> tuple[str, str | None]:
@@ -139,11 +126,7 @@ class Worker:
     # -- startup -----------------------------------------------------------------
 
     def environment(self) -> dict[str, str]:
-        # The parent's session, sandbox and messaging variables belong to the parent, not to agy.
-        environment = {
-            key: value for key, value in memory.child_environment(dict(os.environ)).items()
-            if not key.startswith(PARENT_PREFIXES) and key not in PARENT_VARIABLES
-        }
+        environment = child_environment(dict(os.environ))
         selection = self.spec.get("memory")
         if not isinstance(selection, dict):
             return environment
@@ -322,7 +305,7 @@ class Worker:
         if not text:
             return
         self.segments.append(text)
-        shown, clipped = _clip(text, MESSAGE_LIMIT)
+        shown, clipped = clip(text, MESSAGE_LIMIT)
         self.job.append_event("message", turn=self.turn_number, text=shown, truncated=clipped,
                               push=bool(self.spec.get("push_commentary")) and self.turn_kind == "turn")
 
@@ -365,7 +348,7 @@ class Worker:
         path = self.job.dir / "turns" / f"{self.turn_number}.md"
         path.write_text(text, encoding="utf-8")
         os.chmod(path, 0o600)
-        shown, clipped = _clip(text, FINAL_PUSH_LIMIT)
+        shown, clipped = clip(text, FINAL_PUSH_LIMIT)
         last = {"turn": self.turn_number, "status": status, "final_path": str(path), "error": self.turn_error,
                 "duration_s": duration}
         # A queued message starts on the next tick; the job is not idle in between.
@@ -430,11 +413,11 @@ class Worker:
                 self.chunks.append(str(content.get("text") or ""))
         elif kind == "tool_call":
             self.close_segment()
-            title, _ = _clip(str(update.get("title") or update.get("name") or ""), 400)
+            title, _ = clip(str(update.get("title") or update.get("name") or ""), 400)
             self.job.append_event("tool", turn=self.turn_number, title=title, kind=update.get("kind"))
         elif kind == "tool_call_update":
             if update.get("status") == "failed":
-                title, _ = _clip(str(update.get("title") or update.get("name") or ""), 400)
+                title, _ = clip(str(update.get("title") or update.get("name") or ""), 400)
                 self.job.append_event("tool_failed", turn=self.turn_number, title=title)
         elif kind == "usage_update":
             if isinstance(update.get("used"), int):
@@ -464,7 +447,7 @@ class Worker:
         call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         what = call.get("title") or call.get("name") or "a tool call"
         raw = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
-        summary, _ = _clip(f"{what}" + (f" {json.dumps(raw, ensure_ascii=False)}" if raw else ""), 1500)
+        summary, _ = clip(f"{what}" + (f" {json.dumps(raw, ensure_ascii=False)}" if raw else ""), 1500)
         refusal = self.choice(options, ("reject_once", "reject_always"))
         if self.spec.get("approvals") != "ask":
             self.job.append_event("approval_declined", turn=self.turn_number, request=summary)

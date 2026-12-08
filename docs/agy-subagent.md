@@ -17,22 +17,8 @@ Python 3.11+, standard library only.
 
 ## Install
 
-```bash
-ln -s "$PWD/bin/agy-subagent" ~/.local/bin/agy-subagent   # the CLI must be on PATH
-```
-
-Then the plugin for your host:
-
-```bash
-# Claude Code
-claude plugin marketplace add /path/to/agy-subagent
-claude plugin install agy-subagent@agy-subagent
-
-# Codex
-codex plugin marketplace add /path/to/agy-subagent
-codex plugin add agy-subagent@agy-subagent
-# then trust the plugin's three hooks in Codex (/hooks): they deliver the pushes
-```
+See the [README](../README.md): put `bin/agy-subagent` on PATH, then install the plugin for your
+host (`agy-subagent@subagents` in Claude Code and in Codex; trust its hooks in Codex's `/hooks`).
 
 The plugin contains no code of its own: a skill that teaches the agent the interface, hooks that
 deliver pushes, and (Codex) the MCP server entry. It calls the `agy-subagent` on PATH.
@@ -48,9 +34,9 @@ On Codex, mind three things the plugin's MCP entry settles:
   sees the parent's memory and the server uses the hooks' state directory.
 - Codex trusts plugin hooks by content: after updating the plugin, trust its hooks again.
 
-To update an installed plugin: `claude plugin marketplace update agy-subagent` then
-`claude plugin update agy-subagent@agy-subagent`; `codex plugin add agy-subagent@agy-subagent`
-then trust the hooks again. The CLI and MCP server are the checkout on PATH and need nothing.
+To update an installed plugin: `claude plugin marketplace update subagents` then
+`claude plugin update agy-subagent@subagents`; `codex plugin add agy-subagent@subagents` then
+trust the hooks again. The CLI and MCP server are the checkout on PATH and need nothing.
 
 For memory, also:
 
@@ -241,6 +227,4 @@ permission prompt (agy was configured to always proceed).
 
 ## Development
 
-```bash
-python -m pytest tests          # uses tests/fake_agy.py and tests/fake_mem.py; needs pytest only
-```
+See the [README](../README.md#development).
