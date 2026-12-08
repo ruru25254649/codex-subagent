@@ -26,9 +26,12 @@ Give every subagent a short `--name`; the name works wherever a job is asked for
 
 Other options, only when the user asked for them or the task needs them:
 
-- `--model M --effort E`: `agy-subagent models` lists models and their thinking levels
-  (`--model gemini-4-neon-high` also works). Omit them for agy's own default.
-- `--mode default|accept-edits|auto|plan`: agy's execution mode; omit for agy's setting.
+- `--model M --effort E`: each model takes its own set of efforts (some none);
+  `agy-subagent models` lists them. `--model gemini-4-neon-high` sets both. Omit them for agy's
+  default model and that model's default effort.
+- `--mode`: the subagent runs in agy's `auto` mode (edits and safe commands without asking,
+  irreversible actions need approval). `plan` has it plan first; `default` asks per agy's
+  permission settings.
 - `--cwd DIR`, `--memory-workspace DIR`, `--memory-mode mainline|readonly`.
 - `--approvals ask`: permission requests are pushed to you (answer with `agy-subagent answer`)
   instead of being declined.
@@ -50,7 +53,7 @@ else to do.
 - `agy-subagent send reviewer "message"` answers a question or gives the subagent more work.
   If its turn is running the message joins that turn; otherwise it starts the next turn in the
   same agy conversation, with its context intact. Prefer this to a new subagent for follow-up
-  work.
+  work. `--model`/`--effort` on `send` switch the subagent from that message on.
 - `agy-subagent list` shows your subagents with model, memory and context usage;
   `agy-subagent stop reviewer` ends one; `cancel` only interrupts its current turn.
 - `agy-subagent result reviewer` prints a full final answer when an update was truncated;

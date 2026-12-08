@@ -17,7 +17,7 @@ from pathlib import Path
 from . import memory
 from .acp import AcpError, agy_executable
 from .store import ACTIVE_STATUSES, JOB_PREFIX, Job, StoreError, all_jobs, jobs_of, prune, state_root
-from .worker import EFFORTS
+from .worker import DEFAULT_MODE, EFFORTS, LEVEL_ORDER, split_model
 
 MODES = ("default", "accept-edits", "auto", "plan")
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +70,18 @@ def resolve(reference: object, among: list[str] | None = None) -> str:
             continue
         if record.get("name") == text:
             matches.append((str(record.get("created") or ""), job.id))
+    if not matches and among is None:
+        # Not among the caller's jobs: a name that only one job anywhere has is still clear.
+        for job in all_jobs():
+            try:
+                record = job.read()
+            except StoreError:
+                continue
+            if record.get("name") == text:
+                matches.append((str(record.get("created") or ""), job.id))
+        if len(matches) > 1:
+            raise ApiError(f"several jobs are named {text}: " + ", ".join(job for _, job in sorted(matches))
+                           + ". Use a job ID.")
     if not matches:
         raise ApiError(f"unknown job: {text} (not a job ID, and none of your jobs has that name)")
     return max(matches)[1]
@@ -137,6 +149,8 @@ def describe_event(event: dict) -> str:
         )
     if kind == "failed":
         return f"failed: {event.get('error')}"
+    if kind == "rejected":
+        return f"did not take your message ({event.get('error')}); it is still available for another one"
     if kind == "memory_missing":
         return f"warning: {event.get('message')}"
     if kind == "message":
@@ -187,7 +201,7 @@ def start(
     prompt: str, *, memory_choice: str | None, cwd: str | None = None, model: str | None = None,
     effort: str | None = None, mode: str | None = None, memory_workspace: str | None = None,
     memory_mode: str | None = None, approvals: str = "decline", instructions: str | None = None,
-    name: str | None = None, parent: str | None = None, host: str | None = None, linger: float = 900,
+    name: str | None = None, parent: str | None = None, host: str | None = None, linger: float = 300,
     turn_timeout: float = 0, push_commentary: bool = False, ready_timeout: float = 60,
 ) -> dict[str, object]:
     """Start an agy subagent on a task. Returns at once; the work continues in the background."""
@@ -202,7 +216,8 @@ def start(
         raise ApiError(str(exc)) from exc
     if effort and effort not in EFFORTS:
         raise ApiError(f"effort must be one of {', '.join(EFFORTS)}")
-    if mode and mode not in MODES:
+    mode = mode or DEFAULT_MODE
+    if mode not in MODES:
         raise ApiError(f"mode must be one of {', '.join(MODES)}")
     if approvals not in ("decline", "ask"):
         raise ApiError("approvals must be `decline` or `ask`")
@@ -248,6 +263,7 @@ def send(job_id: str, prompt: str, *, queue: bool = False, model: str | None = N
     status = job.effective_status(record)
     if status not in ACTIVE_STATUSES and not record.get("session"):
         raise ApiError(f"job {job.id} has no agy session to continue ({status}: {record.get('error')})")
+    _check_settings(record, model, effort)
     job.enqueue("turn", prompt=prompt, queue=bool(queue), model=model, effort=effort)
     if status == "running":
         delivery = "queued after the running turn" if queue else "added to the running turn"
@@ -268,6 +284,25 @@ def send(job_id: str, prompt: str, *, queue: bool = False, model: str | None = N
     view = _view(job)
     view["delivery"] = delivery
     return view
+
+
+def _check_settings(record: dict, model: str | None, effort: str | None) -> None:
+    """Refuse a model or thinking level the job's agy session does not offer, before it is queued."""
+    offered = record.get("offered") if isinstance(record.get("offered"), dict) else {}
+    models = offered.get("model") or []
+    if model:
+        base, implied = split_model(model, models)
+        if models and base not in models:
+            raise ApiError(f"model {model!r} is not offered by agy. Available: {', '.join(models)}")
+        effort = effort or implied
+        if base != (record.get("effective") or {}).get("model"):
+            return  # Another model's levels are checked when the worker switches to it.
+    levels = offered.get("effort") or []
+    if effort and levels and effort not in levels:
+        current = (record.get("effective") or {}).get("model")
+        raise ApiError(f"thinking level {effort!r} is not offered for model {current}. Available: {', '.join(levels)}")
+    if effort and not levels and offered:
+        raise ApiError(f"model {(record.get('effective') or {}).get('model')} takes no thinking level")
 
 
 def _control(job_id: str, action: str, **data: object) -> dict[str, object]:
@@ -432,15 +467,20 @@ def models() -> dict[str, object]:
         if not model_id or " " in model_id:
             continue
         base, effort = model_id, None
-        for level in EFFORTS:
+        for level in LEVEL_ORDER:
             if model_id.endswith("-" + level):
                 base, effort = model_id[: -len(level) - 1], level
                 break
         entry = grouped.setdefault(base, {"model": base, "name": display.split(" (")[0].strip(), "efforts": []})
         if effort:
             entry["efforts"].append(effort)
+        else:
+            entry["name"] = display.strip() or base  # `Orchestrator (Neon)`: no level, the whole name.
     if not grouped:
         raise ApiError(f"`agy models` listed nothing: {(done.stderr or done.stdout).strip()[-400:]}")
+    rank = {level: index for index, level in enumerate(LEVEL_ORDER)}
+    for entry in grouped.values():
+        entry["efforts"].sort(key=lambda level: rank.get(level, len(rank)))
     return {"models": list(grouped.values())}
 
 

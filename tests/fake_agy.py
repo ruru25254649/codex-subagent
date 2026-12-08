@@ -26,7 +26,10 @@ from pathlib import Path
 
 LOG = os.environ.get("FAKE_AGY_LOG")
 SESSIONS = Path(os.environ.get("FAKE_AGY_SESSIONS", "/nonexistent"))
-MODELS = ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"]
+MODELS = ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5", "gemini-pro-orchestrator"]
+# Each model has its own thinking levels and default, as in agy; the orchestrator has none.
+LEVELS = {"gemini-4-neon": (["low", "medium", "high", "xhigh"], "high"), "gemini-4-carbon": (["low", "medium", "high"], "high"),
+          "claude-sonnet-5-5": (["low", "medium", "high", "max"], "medium"), "gemini-pro-orchestrator": ([], None)}
 out_lock = threading.Lock()
 state = {"session": None, "turn": None, "next": 1000, "replies": {}, "servers": [], "config": {}}
 
@@ -64,14 +67,16 @@ def say(text):
 
 def config_options():
     current = state["config"]
-    return [
-        {"id": "model", "type": "select", "currentValue": current.get("model", "gemini-4-neon"),
-         "options": [{"value": m, "name": m} for m in MODELS]},
-        {"id": "thought_level", "type": "select", "currentValue": current.get("thought_level", "medium"),
-         "options": [{"value": v, "name": v} for v in ("low", "medium", "high", "xhigh")]},
-        {"id": "mode", "type": "select", "currentValue": current.get("mode", "default"),
-         "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "auto", "plan")]},
-    ]
+    model = current.get("model", "gemini-4-neon")
+    levels, default = LEVELS[model]
+    options = [{"id": "model", "type": "select", "currentValue": model,
+                "options": [{"value": m, "name": m} for m in MODELS]}]
+    if levels:
+        options.append({"id": "thought_level", "type": "select", "currentValue": current.get("thought_level") or default,
+                        "options": [{"value": v, "name": v} for v in levels]})
+    options.append({"id": "mode", "type": "select", "currentValue": current.get("mode", "default"),
+                    "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "auto", "plan")]})
+    return options
 
 
 def session_file(session):
@@ -198,7 +203,13 @@ def handle(message):
             save()
         send({"id": request_id, "result": result})
     elif method == "session/set_config_option":
-        state["config"][params["configId"]] = params["value"]
+        config_id, value = params["configId"], params["value"]
+        if config_id == "thought_level" and value not in LEVELS[state["config"].get("model", "gemini-4-neon")][0]:
+            send({"id": request_id, "error": {"code": -32602, "message": f'Thinking level "{value}" is not offered'}})
+            return
+        state["config"][config_id] = value
+        if config_id == "model":
+            state["config"].pop("thought_level", None)  # A new model starts at its own default level.
         save()
         send({"id": request_id, "result": {"configOptions": config_options()}})
     elif method == "session/prompt":
@@ -235,9 +246,13 @@ def main():
     if command == ["acp"]:
         return acp()
     if command == ["models"]:
+        print("Fetching available models...")
         for model in MODELS:
-            for level in ("low", "high"):
+            levels = LEVELS[model][0]
+            for level in reversed(levels):
                 print(f"{model}-{level}\t{model.title()} ({level.title()})")
+            if not levels:
+                print(f"{model}\tOrchestrator (Carbon)")
         return 0
     if sys.argv[1:3] == ["plugin", "list"]:
         print("Installed plugins:")

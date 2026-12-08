@@ -11,7 +11,7 @@ import json
 import sys
 
 from . import __version__, api, fmt, hostpush
-from .worker import EFFORTS
+from .worker import DEFAULT_MODE, EFFORTS
 
 
 def _print_job(view: dict) -> None:
@@ -45,15 +45,17 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--memory-workspace", help="directory whose memory store to use (default: yours, else found from cwd)")
     start.add_argument("--memory-mode", choices=("mainline", "readonly"), help="default: yours, else mainline")
     start.add_argument("--model", help="agy model, e.g. gemini-4-neon or gemini-4-neon-high (see models)")
-    start.add_argument("--effort", choices=EFFORTS, help="thinking level")
-    start.add_argument("--mode", choices=api.MODES, help="agy execution mode (default: agy's own)")
+    start.add_argument("--effort", choices=EFFORTS, help="thinking level; which ones a model takes: models")
+    start.add_argument("--mode", choices=api.MODES, default=DEFAULT_MODE,
+                       help=f"agy execution mode (default: {DEFAULT_MODE}: edits and safe commands without asking)")
     start.add_argument("--cwd", help="working directory of the subagent (default: here)")
     start.add_argument("--approvals", choices=("decline", "ask"), default="decline",
                        help="when agy asks for permission: decline, or ask the parent")
     start.add_argument("--instructions", help="extra instructions for the subagent")
     start.add_argument("--name", help="a label shown with the job")
     start.add_argument("--parent", help="ID of the agent to push to (default: detected from the host)")
-    start.add_argument("--linger", type=float, default=900, help="seconds an idle job keeps its agy process")
+    start.add_argument("--linger", type=float, default=300,
+                       help="seconds an idle job keeps its agy process (about 250 MB); `send` resumes it later")
     start.add_argument("--turn-timeout", type=float, default=0, help="interrupt a turn after this many seconds")
     start.add_argument("--push-commentary", action="store_true", help="also push the subagent's interim messages")
     start.add_argument("--wait", action="store_true", help="then wait like `wait`, printing what is pushed")
@@ -209,8 +211,20 @@ def run(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _parse(argv: list[str] | None) -> argparse.Namespace:
+    parser = _parser()
+    arguments, extra = parser.parse_known_args(argv)
+    # argparse leaves a positional prompt unread when options sit between it and the job
+    # (`send JOB --effort high "text"`); take it as the prompt.
+    if extra and getattr(arguments, "prompt", "unset") is None and len(extra) == 1 and not extra[0].startswith("-"):
+        arguments.prompt = extra[0]
+    elif extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    return arguments
+
+
 def main(argv: list[str] | None = None) -> int:
-    arguments = _parser().parse_args(argv)
+    arguments = _parse(argv)
     try:
         return run(arguments)
     except api.ApiError as exc:

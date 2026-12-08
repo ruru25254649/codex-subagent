@@ -19,8 +19,9 @@ Call `agy_start` with `prompt`, a short `name` (it works wherever a job is asked
 - a profile of the workspace's memory store: `agy_memory_profiles` lists them with their
   titles. Pick the one whose memory fits the subagent's task, not necessarily yours.
 
-Set `model`/`effort` (see `agy_models`), `mode`, `cwd` or `approvals: "ask"` only when the user
-asked for them or the task needs them.
+Set `model`/`effort`, `mode`, `cwd` or `approvals: "ask"` only when the user asked for them or
+the task needs them. Each model takes its own set of efforts (some none): `agy_models` lists
+them. The subagent runs in agy's `auto` mode unless you choose `plan` or `default`.
 
 ## Hear back
 

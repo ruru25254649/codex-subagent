@@ -23,7 +23,7 @@ import time
 
 from . import __version__, api, fmt
 from .store import PLACEHOLDER_PARENT
-from .worker import EFFORTS
+from .worker import DEFAULT_MODE, EFFORTS
 
 WAIT_DEFAULT = 45.0
 WAIT_MAX = 3600.0
@@ -57,8 +57,11 @@ TOOLS = [
                 "agy_memory_profiles. Pick what fits its task.")},
             "name": {"type": "string", "description": "A short name for the subagent, e.g. reviewer. Usable in place of the job ID."},
             "model": {"type": "string", "description": "agy model from agy_models, e.g. gemini-4-neon. Default: agy's own."},
-            "effort": {"type": "string", "enum": list(EFFORTS), "description": "Thinking level."},
-            "mode": {"type": "string", "enum": list(api.MODES), "description": "agy execution mode. Default: agy's own."},
+            "effort": {"type": "string", "enum": list(EFFORTS),
+                       "description": "Thinking level. Which ones a model takes: agy_models. Default: the model's own."},
+            "mode": {"type": "string", "enum": list(api.MODES), "description": (
+                f"agy execution mode. Default: {DEFAULT_MODE} (edits and safe commands without asking, irreversible "
+                "actions need approval); plan to have it plan first; default to ask per agy's permission settings.")},
             "memory_workspace": {"type": "string", "description": "Directory whose memory store to use. Default: yours, else found from cwd."},
             "memory_mode": {"type": "string", "enum": ["mainline", "readonly"]},
             "cwd": {"type": "string", "description": "Working directory of the subagent. Default: this server's directory."},
@@ -76,6 +79,8 @@ TOOLS = [
         "inputSchema": _schema({
             "job": _JOB, "prompt": {"type": "string"},
             "queue": {"type": "boolean", "description": "Run after the current turn instead of joining it."},
+            "model": {"type": "string", "description": "Switch the job to this agy model from this message on."},
+            "effort": {"type": "string", "enum": list(EFFORTS), "description": "Switch the thinking level from this message on."},
         }, ("job", "prompt")),
     },
     {
@@ -178,7 +183,8 @@ class Server:
                 return "This session has started no job."
             return fmt.wait_text(self.wait_all(timeout))
         if name == "agy_send":
-            return fmt.job_text(api.send(a["job"], a["prompt"], queue=bool(a.get("queue"))))
+            return fmt.job_text(api.send(a["job"], a["prompt"], queue=bool(a.get("queue")), model=a.get("model"),
+                                         effort=a.get("effort")))
         if name == "agy_status":
             if a.get("job"):
                 return fmt.job_text(api.status(a["job"]))

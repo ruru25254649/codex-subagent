@@ -35,7 +35,11 @@ FINAL_PUSH_LIMIT = 12000
 STOP_GRACE = 8.0  # seconds a stopping worker waits for agy to end a cancelled turn
 MESSAGE_LIMIT = 4000
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-EFFORTS = ("low", "medium", "high", "xhigh")
+# Thinking levels, as `agy --effort` names them. Which ones a model takes is agy's to say: the
+# session's `thought_level` option lists them, and they differ by model and account.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+LEVEL_ORDER = ("minimal", *EFFORTS)
+DEFAULT_MODE = "auto"
 PARENT_PREFIXES = ("CLAUDE_CODE_", "CLAUDECODE", "CODEX_THREAD", "CODEX_SESSION", "CODEX_SANDBOX", "ANTIGRAVITY_")
 PARENT_VARIABLES = ("AGY_SUBAGENT_PARENT", "AGY_SUBAGENT_HOST")
 
@@ -80,7 +84,7 @@ def split_model(model: str, offered: list[str]) -> tuple[str, str | None]:
     """`gemini-4-neon-low` as the session's model `gemini-4-neon` plus thinking level `low`."""
     if model in offered:
         return model, None
-    for effort in EFFORTS:
+    for effort in LEVEL_ORDER:
         base = model[: -len(effort) - 1]
         if model.endswith("-" + effort) and base in offered:
             return base, effort
@@ -236,7 +240,11 @@ class Worker:
             raise Stop("failed", f"agy offers no `{config_id}` setting for this session")
         values = _values(option)
         if values and value not in values:
-            raise Stop("failed", f"{config_id} {value!r} is not offered by agy. Available: {', '.join(values)}")
+            what = {"thought_level": "thinking level", "model": "model", "mode": "mode"}.get(config_id, config_id)
+            scope = ""
+            if config_id == "thought_level" and self.options.get("model"):
+                scope = f" for model {self.options['model'].get('currentValue')}"
+            raise Stop("failed", f"{what} {value!r} is not offered by agy{scope}. Available: {', '.join(values)}")
         result = self.acp.request("session/set_config_option",
                                   {"sessionId": self.session, "configId": config_id, "value": value}, timeout=60)
         if result.get("configOptions"):
@@ -251,10 +259,13 @@ class Worker:
             self.set_option("thought_level", str(effort))
         if mode:
             self.set_option("mode", str(mode))
+        offered: dict[str, list[str]] = {}
         for key, config_id in (("model", "model"), ("effort", "thought_level"), ("mode", "mode")):
             option = self.options.get(config_id)
-            if option is not None:
-                self.effective[key] = option.get("currentValue")
+            self.effective[key] = option.get("currentValue") if option is not None else None
+            offered[key] = _values(option)
+        # What `send` may ask for next: the job's model list and its current model's levels.
+        self.job.update(effective=self.effective, offered=offered)
 
     # -- turns -------------------------------------------------------------------
 
@@ -264,7 +275,18 @@ class Worker:
 
     def begin_turn(self, command: dict, kind: str = "turn") -> None:
         if command.get("model") or command.get("effort"):
-            self.configure(command.get("model"), command.get("effort"), None)
+            try:
+                self.configure(command.get("model"), command.get("effort"), None)
+            except Stop as refused:
+                # A bad setting refuses this message, not the job.
+                self.job.update(status="running" if self.queue else "idle")
+                self.job.append_event("rejected", push=True, error=refused.error,
+                                      prompt=str(command.get("prompt") or "")[:300])
+                self.idle_since = time.monotonic()
+                return
+            # A later resume sets the session up as it is now, not as it was started.
+            self.spec.update(model=self.effective.get("model"), effort=self.effective.get("effort"))
+            self.job.update(spec=self.spec)
         self.segments, self.chunks = [], []
         self.stop_reason = self.turn_error = None
         self.interrupting = False
@@ -540,7 +562,7 @@ class Worker:
         if self.queue:
             self.begin_turn(self.queue.pop(0))
             return
-        if now - self.idle_since > float(self.spec.get("linger") or 900) and not self.job.has_commands():
+        if now - self.idle_since > float(self.spec.get("linger") or 300) and not self.job.has_commands():
             raise Stop("detached")
 
     # -- main loop -----------------------------------------------------------------

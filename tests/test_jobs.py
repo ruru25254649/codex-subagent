@@ -110,19 +110,48 @@ def test_approval_requests_are_declined_unless_the_parent_is_asked(agy):
 
 
 def test_model_and_effort_become_session_config(agy):
-    view = start("hi", model="gemini-4-carbon", effort="high", mode="plan")
+    view = start("hi", model="gemini-4-carbon", effort="low", mode="plan")
     agy.settle(view["job"])
     settings = [(r["params"]["configId"], r["params"]["value"]) for r in agy.requests("session/set_config_option")]
-    assert settings == [("model", "gemini-4-carbon"), ("thought_level", "high"), ("mode", "plan")]
-    assert api.status(view["job"])["effective"] == {"model": "gemini-4-carbon", "effort": "high", "mode": "plan"}
-    combined = start("hi", model="claude-sonnet-5-5-low")
+    assert settings == [("model", "gemini-4-carbon"), ("thought_level", "low"), ("mode", "plan")]
+    assert api.status(view["job"])["effective"] == {"model": "gemini-4-carbon", "effort": "low", "mode": "plan"}
+    combined = start("hi", model="claude-sonnet-5-5-max")
     agy.settle(combined["job"])
-    assert api.status(combined["job"])["effective"]["effort"] == "low"
+    assert api.status(combined["job"])["effective"]["effort"] == "max"
 
 
-def test_unknown_model_fails_the_job_with_the_choices(agy):
+def test_the_mode_is_auto_unless_chosen(agy):
+    view = start("hi")
+    agy.settle(view["job"])
+    assert ("mode", "auto") in [(r["params"]["configId"], r["params"]["value"]) for r in agy.requests("session/set_config_option")]
+    assert api.status(view["job"])["effective"] == {"model": "gemini-4-neon", "effort": "high", "mode": "auto"}
+
+
+def test_unknown_model_or_level_fails_the_start_with_the_choices(agy):
     with pytest.raises(api.ApiError, match="gemini-4-neon, gemini-4-carbon"):
         start("hi", model="gpt-9")
+    with pytest.raises(api.ApiError, match="'xhigh' is not offered by agy for model gemini-4-carbon. Available: low, medium, high"):
+        start("hi", model="gemini-4-carbon", effort="xhigh")
+    view = start("hi", model="gemini-pro-orchestrator")  # A model without thinking levels.
+    agy.settle(view["job"])
+    assert api.status(view["job"])["effective"]["effort"] is None
+
+
+def test_send_checks_settings_against_the_jobs_model(agy):
+    view = start("first", model="gemini-4-carbon")
+    agy.pushes(view["job"])
+    agy.settle(view["job"])
+    with pytest.raises(api.ApiError, match="'xhigh' is not offered for model gemini-4-carbon. Available: low, medium, high"):
+        api.send(view["job"], "next", effort="xhigh")
+    with pytest.raises(api.ApiError, match="model 'gpt-9' is not offered"):
+        api.send(view["job"], "next", model="gpt-9")
+    # Another model's levels are known once the worker has switched: a refusal there spares the job.
+    api.send(view["job"], "next", model="gemini-4-neon", effort="max")
+    [event] = agy.pushes(view["job"])
+    assert event["type"] == "rejected" and "'max' is not offered by agy for model gemini-4-neon" in event["error"]
+    api.send(view["job"], "switch", model="gemini-4-neon-xhigh")
+    assert agy.pushes(view["job"])[0]["final"] == "echo: switch"
+    assert api.status(view["job"])["effective"]["effort"] == "xhigh"
 
 
 def test_idle_job_detaches_and_a_message_resumes_its_session(agy):
@@ -200,14 +229,18 @@ def test_bad_requests_are_refused_before_anything_starts(agy):
     assert store.all_jobs() == []
 
 
-def test_models_are_grouped_with_their_efforts(agy):
-    models = api.models()["models"]
-    assert models[0] == {"model": "gemini-4-neon", "name": "Gemini-4-Neon", "efforts": ["low", "high"]}
+def test_models_are_listed_with_their_own_levels(agy):
+    models = {m["model"]: m for m in api.models()["models"]}
+    assert models["gemini-4-neon"]["efforts"] == ["low", "medium", "high", "xhigh"]
+    assert models["claude-sonnet-5-5"]["efforts"] == ["low", "medium", "high", "max"]
+    assert models["gemini-pro-orchestrator"] == {"model": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)",
+                                                 "efforts": []}
 
 
 @pytest.mark.parametrize("model, expected", [
     ("gemini-4-neon", ("gemini-4-neon", None)),
     ("gemini-4-neon-xhigh", ("gemini-4-neon", "xhigh")),
+    ("gemini-4-neon-max", ("gemini-4-neon", "max")),
     ("unknown-low", ("unknown-low", None)),
 ])
 def test_model_names_with_an_effort_are_split(model, expected):
@@ -231,3 +264,15 @@ def test_the_parents_identity_is_not_passed_to_agy(agy, monkeypatch):
     agy.settle(view["job"])
     assert agy.logged("env") == [{}]
     assert json.loads(json.dumps(api.status(view["job"])))["parent"] == "parent-a"
+
+
+def test_a_name_unique_across_parents_still_resolves(agy, monkeypatch):
+    solo = start("a", parent="p1", name="solo")
+    start("b", parent="p1", name="dup")
+    start("c", parent="p2", name="dup")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "p3")
+    assert api.status("solo")["job"] == solo["job"]
+    with pytest.raises(api.ApiError, match="several jobs are named dup"):
+        api.status("dup")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "p2")
+    assert api.status("dup")["parent"] == "p2"  # One's own job wins.

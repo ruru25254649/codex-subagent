@@ -267,7 +267,9 @@ def test_mcp_server_starts_waits_and_continues_a_job(agy):
         assert failed and "Choose one of: inherit, none, default, review" in refused
         assert "missing argument" in client.tool("agy_send", job=job_id)[0]
         assert "- review: review title" in client.tool("agy_memory_profiles")[0]
-        assert "gemini-4-neon: efforts low, high" in client.tool("agy_models")[0]
+        listing = client.tool("agy_models")[0]
+        assert "gemini-4-neon (Gemini-4-Neon): effort low, medium, high, xhigh" in listing
+        assert "gemini-pro-orchestrator (Orchestrator (Carbon)): no effort setting" in listing
         assert client.request("nope")["error"]["code"] == -32601
     finally:
         client.close()
@@ -325,6 +327,15 @@ def test_cli_detects_the_parent_and_waits_for_pushes(agy):
     assert view["job"] in run_cli("list", CLAUDE_CODE_SESSION_ID="claude-session-7").stdout
     assert run_cli("list", CLAUDE_CODE_SESSION_ID="someone-else").stdout.strip() == "No jobs."
     assert "- inherit: your own memory (you have none" in run_cli("memory-profiles").stdout
+
+
+def test_cli_takes_the_prompt_after_options(agy):
+    view = start("first", parent="p")
+    agy.settle(view["job"])
+    sent = run_cli("send", view["job"], "--effort", "low", "second", "--json")
+    assert sent.returncode == 0, sent.stderr
+    assert "echo: second" in run_cli("wait", view["job"], "--timeout", "15").stdout
+    assert run_cli("send", view["job"], "a", "b").returncode == 2
 
 
 def test_cli_wait_times_out_with_status_3_and_errors_with_1(agy):

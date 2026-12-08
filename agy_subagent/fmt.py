@@ -50,7 +50,7 @@ def profiles_text(value: dict) -> str:
 
 
 def models_text(value: dict) -> str:
-    return "\n".join(
-        f"{m['model']}" + (f": efforts {', '.join(m['efforts'])}" if m["efforts"] else "") + f" ({m['name']})"
-        for m in value["models"]
-    )
+    lines = [f"{m['model']} ({m['name']}): " + (f"effort {', '.join(m['efforts'])}" if m["efforts"] else "no effort setting")
+             for m in value["models"]]
+    lines.append("Each model takes only the efforts listed for it; `gemini-4-neon-high` names model and effort at once.")
+    return "\n".join(lines)
