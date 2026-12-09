@@ -1,12 +1,15 @@
-"""MCP binding for agy subagents (`agy-subagent mcp`, used by the Codex plugin): the shared tools,
-plus agy's own start parameters and the `agy_models` tool.
+"""MCP binding for agy subagents (`agy-subagent mcp`, used by the Codex and agy plugins): the shared
+tools, plus agy's own start parameters and the `agy_models` tool.
 
 Codex runs MCP servers outside its command sandbox, so a subagent started here can reach the
 network and agy's own files even when the parent's shell commands cannot. Codex also passes an
 MCP server only a few environment variables; the plugin's `env_vars` adds the memory and
 agy-subagent ones, so `inherit` sees the parent's memory profile. Jobs are bound to the calling
-session by the Codex `PostToolUse` hook (Codex names its thread in `_meta` too, but only the hook's
-`session_id` is sure to be the one its other hooks deliver to).
+conversation by the host's `PostToolUse` hook (Codex names its thread in `_meta` too, but only the
+hook's `session_id` is sure to be the one its other hooks deliver to).
+
+agy itself runs the server with `--listen` (see `subagent_core.mcp`); an agy parent also has
+subagents of its own, so it is told when to use which.
 """
 from __future__ import annotations
 
@@ -28,6 +31,13 @@ class AgyMcp(McpServer):
     VERSION = __version__
     api = api
     fmt = fmt
+    HOST_NOTES = {"agy": (
+        "You also have your own invoke_subagent; it is the default for a subtask: it starts at once in this "
+        "session, takes a model tier (Model) and an isolated workspace (Workspace) and, if you were started by "
+        "magy, a memory profile (a first prompt line `Memory-Profile: <profile>`). Use agy_start only when the "
+        "subagent needs what invoke_subagent cannot give: a particular agy model or thinking level, its own "
+        "execution mode or approval handling, or a memory profile while you were not started by magy."
+    )}
 
     @classmethod
     def start_properties(cls) -> dict:
@@ -69,6 +79,9 @@ class AgyMcp(McpServer):
 
 TOOLS = AgyMcp.tools()
 INSTRUCTIONS = AgyMcp.instructions()
+LISTEN_INSTRUCTIONS = AgyMcp.instructions(listen=True)
+LISTEN_DESCRIPTIONS = AgyMcp.listen_descriptions()
+LISTEN_JOB = AgyMcp.listen_job()
 
 
 def serve(listen: bool = False, host: str | None = None) -> int:

@@ -106,6 +106,10 @@ class McpServer:
     # -- descriptions --------------------------------------------------------------------------
 
     @classmethod
+    def a_title(cls) -> str:
+        return ("an " if cls.TITLE[:1].lower() in "aeiou" else "a ") + cls.TITLE
+
+    @classmethod
     def instructions(cls, listen: bool = False) -> str:
         p = cls.PREFIX
         if listen:
@@ -131,7 +135,7 @@ class McpServer:
         p = cls.PREFIX
         return {
             f"{p}_start": (
-                f"Start a {cls.TITLE} subagent on a task. The call runs in the background until the subagent "
+                f"Start {cls.a_title()} subagent on a task. The call runs in the background until the subagent "
                 "reports (a question, progress or its final answer) and returns that report: a long call means "
                 "it is still working, so do not cancel it. Carry on, or end your turn; you are woken with the "
                 "report. Write the prompt as a complete brief: the subagent starts with no knowledge of this "
@@ -165,7 +169,7 @@ class McpServer:
             {
                 "name": f"{p}_start",
                 "description": (
-                    f"Start a {cls.TITLE} subagent on a task and return immediately with its job ID. Write the "
+                    f"Start {cls.a_title()} subagent on a task and return immediately with its job ID. Write the "
                     "prompt as a complete brief: the subagent starts with no knowledge of this conversation. "
                     "Choose its memory. Give it a name; the name works wherever a job is asked for."
                 ),

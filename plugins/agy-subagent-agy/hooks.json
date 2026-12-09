@@ -1,0 +1,30 @@
+{
+  "agy-subagent": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hook.sh PreInvocation",
+        "timeout": 20
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hook.sh PostToolUse",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./hook.sh Stop",
+        "timeout": 86400
+      }
+    ]
+  }
+}
