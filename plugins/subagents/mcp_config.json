@@ -5,18 +5,26 @@
       "args": [
         "mcp",
         "--host",
-        "agy"
+        "agy",
+        "--bells"
       ],
-      "timeoutSeconds": 3700,
+      "timeoutSeconds": 86400,
       "tools": {
         "codex_start": {
-          "eager": true
+          "eager": true,
+          "background": "always"
         },
         "codex_send": {
-          "eager": true
+          "eager": true,
+          "background": "always"
         },
         "codex_answer": {
-          "eager": true
+          "eager": true,
+          "background": "always"
+        },
+        "codex_wait": {
+          "eager": true,
+          "background": "always"
         },
         "codex_status": {
           "eager": true
@@ -28,18 +36,26 @@
       "args": [
         "mcp",
         "--host",
-        "agy"
+        "agy",
+        "--bells"
       ],
-      "timeoutSeconds": 3700,
+      "timeoutSeconds": 86400,
       "tools": {
         "agy_start": {
-          "eager": true
+          "eager": true,
+          "background": "always"
         },
         "agy_send": {
-          "eager": true
+          "eager": true,
+          "background": "always"
         },
         "agy_answer": {
-          "eager": true
+          "eager": true,
+          "background": "always"
+        },
+        "agy_wait": {
+          "eager": true,
+          "background": "always"
         },
         "agy_status": {
           "eager": true

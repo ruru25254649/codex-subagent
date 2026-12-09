@@ -46,7 +46,7 @@ class AgyCli(Cli):
 
     def serve_mcp(self, arguments: argparse.Namespace) -> int:
         from . import mcp
-        return mcp.serve(arguments.listen, arguments.host)
+        return mcp.serve(arguments.listen, arguments.host, getattr(arguments, "bells", False))
 
 
 CLI = AgyCli(api, hostpush, __version__)

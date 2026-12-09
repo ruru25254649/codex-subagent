@@ -80,5 +80,5 @@ TOOLS = AgyMcp.tools()
 INSTRUCTIONS = AgyMcp.instructions()
 
 
-def serve(listen: bool = False, host: str | None = None) -> int:
-    return AgyMcp(listen, host).serve()
+def serve(listen: bool = False, host: str | None = None, bells: bool = False) -> int:
+    return AgyMcp(listen, host, bells).serve()

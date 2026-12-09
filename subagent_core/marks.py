@@ -13,8 +13,9 @@ that cannot be written or read only costs the parent the model call it was meant
 - `rest`: the reply whose calls ended the parent's turn (Claude Code), for the listener that then
   takes over.
 - `steps`: the tool calls of the parent's recent steps (agy), by step index: which of them were
-  such calls, and whether they succeeded; `invocation`, when its latest model call started, and
-  `failed`, when the server last answered such a call with an error.
+  such calls, and whether they succeeded; `invocation`, when its latest model call started,
+  `stopped`, when its turn last ended (so whether it is working now), and `failed`, when the
+  server last answered such a call with an error.
 """
 from __future__ import annotations
 
@@ -114,6 +115,22 @@ def note_invocation(roots: list[Path], parent: str) -> None:
 
 def invocation_at(roots: list[Path], parent: str) -> float:
     return _latest(roots, parent, "invocation")
+
+
+def note_stopped(roots: list[Path], parent: str) -> None:
+    """The turn of `parent` is ending (agy's `Stop`)."""
+    if roots:
+        _write(_path(roots[0], parent, "stopped"), {"at": time.time()})
+
+
+def working_since(roots: list[Path], parent: str, stale: float = 600.0) -> float | None:
+    """When the turn `parent` is in began to make its latest model call, or None when it is idle:
+    no model call since its turn last ended. A model call older than `stale` seconds with no end
+    noted counts as idle too (its `Stop` may never have been seen)."""
+    started = invocation_at(roots, parent)
+    if not started or started <= _latest(roots, parent, "stopped") or time.time() - started > stale:
+        return None
+    return started
 
 
 def _latest(roots: list[Path], parent: str, what: str) -> float:

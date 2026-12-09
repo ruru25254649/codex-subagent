@@ -55,6 +55,10 @@ So after starting a subagent, carry on with other work, or end your turn if ther
 else to do: you are continued with its update. A reply that only starts or messages subagents
 may end your turn by itself.
 
+If you are agy, `codex_start`, `codex_send` and `codex_answer` run in the background and stay
+open until a subagent has news, which is how its update wakes you: do not wait for them, and
+refer to the subagent by its name.
+
 `codex_status` shows what a subagent is doing (tool calls, its latest action, its latest
 progress note) when you need to look. Asked again within two minutes with nothing new, it waits
 until something changes.

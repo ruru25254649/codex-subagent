@@ -69,20 +69,25 @@ def test_codex_gets_both_servers_and_plain_hooks():
     assert hooks["Stop"][0]["hooks"][0]["timeout"] >= 86400
 
 
-def test_agy_gets_both_servers_in_the_foreground_and_its_own_hooks():
+def test_agy_gets_both_servers_with_doorbells_and_its_own_hooks():
     servers = load("mcp_config.json")["mcpServers"]
     assert {name: (server["command"], server["args"]) for name, server in servers.items()} == {
-        "codex": ("codex-subagent", ["mcp", "--host", "agy"]),
-        "agy": ("agy-subagent", ["mcp", "--host", "agy"]),
+        "codex": ("codex-subagent", ["mcp", "--host", "agy", "--bells"]),
+        "agy": ("agy-subagent", ["mcp", "--host", "agy", "--bells"]),
     }
-    assert "background" not in json.dumps(servers) and "--listen" not in json.dumps(servers)
-    assert all(server["timeoutSeconds"] > 600 for server in servers.values())
+    assert "--listen" not in json.dumps(servers)
+    for prefix, server in servers.items():
+        # A doorbell is answered before agy's time limit ends it with an error (see subagent_core.mcp).
+        assert server["timeoutSeconds"] == 86400
+        tools = server["tools"]
+        assert set(tools) == {f"{prefix}_{op}" for op in ("start", "send", "answer", "wait", "status")}
+        for operation in ("start", "send", "answer", "wait"):
+            assert tools[f"{prefix}_{operation}"] == {"eager": True, "background": "always"}
+        assert tools[f"{prefix}_status"] == {"eager": True}
     hooks = load("hooks.json")["subagents"]
-    # No PreToolUse: it could deny tools on failure.
-    assert set(hooks) == {"PreInvocation", "PostToolUse", "PostInvocation", "Stop"}
-    (every_tool,) = hooks["PostToolUse"]
-    assert every_tool["matcher"] == "*"  # PostInvocation must know every call of a step.
+    # No PreToolUse: it could deny tools on failure. No PostToolUse: PostInvocation reads the
+    # step's calls from agy's transcript, and a background call's PostToolUse comes only at its end.
+    assert set(hooks) == {"PreInvocation", "PostInvocation", "Stop"}
     assert hooks["Stop"][0]["timeout"] >= 86400
     for event, entries in hooks.items():
-        handlers = entries[0]["hooks"] if event == "PostToolUse" else entries
-        assert all(handler["command"] == f"sh ./hooks/hook.sh agy {event}" for handler in handlers)
+        assert all(handler["command"] == f"sh ./hooks/hook.sh agy {event}" for handler in entries)

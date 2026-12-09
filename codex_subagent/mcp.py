@@ -74,5 +74,5 @@ TOOLS = CodexMcp.tools()
 INSTRUCTIONS = CodexMcp.instructions()
 
 
-def serve(listen: bool = False, host: str | None = None) -> int:
-    return CodexMcp(listen, host).serve()
+def serve(listen: bool = False, host: str | None = None, bells: bool = False) -> int:
+    return CodexMcp(listen, host, bells).serve()

@@ -2,7 +2,10 @@
 
 Tools mirror the CLI commands, named `<prefix>_<operation>`, except `wait`: nothing here waits for
 a subagent's report, since the host's hooks bring it (see `subagent_core.hostpush`). Start, send
-and answer return at once. Each call runs on its own thread, so the server keeps answering while
+and answer return at once, except under `--bells` (agy, which runs them in the background): then
+each leaves its request open as a doorbell that is answered only to wake the parent when its
+subagents have news, and `<prefix>_wait` is a doorbell that does no work (see
+`subagent_core.bells`). Each call runs on its own thread, so the server keeps answering while
 a status that came again too soon is held until something changes.
 
 Who called is not always known here. A job's parent is, in this order: the kind's explicit
@@ -33,6 +36,7 @@ import threading
 import time
 from types import ModuleType
 
+from . import bells as doorbells
 from . import family as families
 from . import fmt, marks
 from .api import DECISIONS, ApiError
@@ -42,6 +46,8 @@ LOOK_AGAIN = 120.0  # a status asked again this soon, with nothing new, waits fo
 HOLD_MAX = 600.0    # at most this long; within every host's tool-call timeout
 HOLD_POLL = 0.5
 NEUTRAL_OPERATIONS = ("start", "send", "answer")   # calls that leave the parent nothing to do
+DOORBELLS = (*NEUTRAL_OPERATIONS, "wait")         # under --bells, calls that stay open until news
+BELL_MAX = 86000.0  # a doorbell is answered before agy's time limit for the call (86400 s) ends it
 AGY_CALLER = "antigravity.google/conversation_id"
 CLAUDE_CALL = "claudecode/toolUseId"
 
@@ -236,12 +242,93 @@ class McpServer:
             )
         return copy.deepcopy(listed)
 
+    # -- doorbells (`--bells`) ------------------------------------------------------------------
+
+    @classmethod
+    def bells_note(cls) -> str:
+        return (
+            f"Here {cls.PREFIX}_start, {cls.PREFIX}_send and {cls.PREFIX}_answer run in the background and stay "
+            "open: such a call completes only when one of your subagents has news for you, which comes with it, "
+            "and it wakes you if you have ended your turn. Do not wait for it. Refer to a job by its name. If you "
+            f"are told that nothing is listening for subagents still working, make one {cls.PREFIX}_wait call."
+        )
+
+    @classmethod
+    def wait_tool(cls) -> dict:
+        return {
+            "name": f"{cls.PREFIX}_wait",
+            "description": (
+                "Listen for your subagents, of every kind, in the background: the call stays open and completes "
+                "when one of them has news for you, which comes with it. Make this call, and only when you are "
+                "told that nothing is listening for subagents still working; then carry on or end your turn."
+            ),
+            "inputSchema": schema({}),
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        }
+
+    def _hang(self, parent: str) -> "doorbells.Bell | None":
+        bell = doorbells.Bell.hang(self.api.API.Job.state_root(), parent)
+        if bell is None:
+            return None
+        with self._bells_lock:
+            self._own[parent] = self._own.get(parent, 0) + 1
+            if parent not in self._ringers:
+                self._ringers.add(parent)
+                threading.Thread(target=self._ring_for, args=(parent,), daemon=True).start()
+        return bell
+
+    def _take_down(self, parent: str, bell: "doorbells.Bell") -> None:
+        bell.take_down()
+        with self._bells_lock:
+            self._own[parent] = max(0, self._own.get(parent, 0) - 1)
+
+    def _ring_for(self, parent: str) -> None:
+        """Decide for the parent's doorbells while this server holds one of them."""
+        ringer = doorbells.Ringer(parent, families.apis(self.api.API), self.api.API.ENV_PREFIX)
+        while True:
+            with self._bells_lock:
+                if not self._own.get(parent):
+                    self._ringers.discard(parent)
+                    return
+            try:
+                ringer.tick()
+            except Exception:
+                pass  # Next time; a doorbell that never rings is answered at bell_max.
+            time.sleep(doorbells.TICK)
+
+    def _worth_waiting(self, parent: str) -> bool:
+        family = families.Family({parent}, families.apis(self.api.API))
+        members = family.members()
+        return bool(family.working(members) or family.pending(members))
+
+    def _rung(self, parent: str, bell: "doorbells.Bell", request_id: object) -> str | None:
+        """Leave the request open until its doorbell rings: what to answer, or None if the host gave up."""
+        bell.arm()
+        began = time.monotonic()
+        try:
+            while True:
+                text = bell.rung()
+                if text is not None:
+                    return text
+                if request_id in self._cancelled:
+                    return None
+                if time.monotonic() - began >= self.bell_max:
+                    return (f"Nothing new yet from your subagents, which are still working; this call could not stay "
+                            f"open longer. Make one {self.PREFIX}_wait call to keep listening.")
+                time.sleep(doorbells.POLL)
+        finally:
+            self._take_down(parent, bell)
 
     # -- one connection -------------------------------------------------------------------------
 
-    def __init__(self, listen: bool = False, host: str | None = None) -> None:
+    def __init__(self, listen: bool = False, host: str | None = None, bells: bool = False) -> None:
         del listen  # `--listen` (background calls that stay open until a report) is gone; accepted and ignored.
         self.host = host
+        self.bells = bells
+        self._bells_lock = threading.Lock()
+        self._own: dict[str, int] = {}
+        self._ringers: set[str] = set()
+        self.bell_max = float(os.environ.get("SUBAGENTS_BELL_MAX") or BELL_MAX)
         explicit = (os.environ.get(self.PARENT_ENV) or "").strip()
         detected, _ = (None, None) if explicit else self.api.detect_parent(host)
         if explicit:
@@ -263,10 +350,20 @@ class McpServer:
     def listed_tools(self) -> list[dict]:
         tools = self.tools()
         note = self.host_note()
+        p = self.PREFIX
         for tool in tools:
-            if note and tool["name"] == f"{self.PREFIX}_start":
+            if self.bells and tool["name"] in (f"{p}_start", f"{p}_send", f"{p}_answer"):
+                tool["description"] = (tool["description"].replace(" and return immediately with its job ID", "")
+                                       + " The call runs in the background and stays open until one of your "
+                                       "subagents has news for you, which comes with it: do not wait for it.")
+            if note and tool["name"] == f"{p}_start":
                 tool["description"] += " " + note
+        if self.bells:
+            tools.append(self.wait_tool())
         return tools
+
+    def server_instructions(self) -> str:
+        return "\n\n".join(filter(None, [self.instructions(), self.bells_note() if self.bells else "", self.host_note()]))
 
     def write(self, message: dict) -> None:
         with self._out:
@@ -326,6 +423,8 @@ class McpServer:
             return fmt.job_text(api.answer(a["job"], a["request"], a.get("decision") or "decline", a.get("text")))
         if operation == "memory_profiles":
             return fmt.profiles_text(api.memory_profiles(cwd=a.get("cwd"), memory_workspace=a.get("memory_workspace")))
+        if operation == "wait" and self.bells:
+            return ""  # A doorbell that does no work.
         own = self.call_own(name, a)
         if own is not None:
             return own
@@ -377,6 +476,17 @@ class McpServer:
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         name = str(params.get("name"))
         request_meta = params.get("_meta")
+        operation = name[len(self.PREFIX) + 1:] if name.startswith(self.PREFIX + "_") else ""
+        bell = None
+        if self.bells and operation in DOORBELLS:
+            parent = self.caller(request_meta)
+            if operation == "wait" and not self._worth_waiting(parent):
+                self.write({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": (
+                    "Nothing to wait for: no subagent of yours is working, and there is no news.")}], "isError": False}})
+                return
+            # Hung before the work, so that the host's Stop hook, which may run before the work is
+            # done, knows something will wake the parent.
+            bell = self._hang(parent)
         try:
             text, failed = self.call(name, arguments, request_meta, request_id), False
         except ApiError as exc:
@@ -385,13 +495,22 @@ class McpServer:
             text, failed = f"error: missing argument {exc}", True
         except Exception as exc:
             text, failed = f"error: {type(exc).__name__}: {exc}", True
-        if name.startswith(self.PREFIX + "_") and name[len(self.PREFIX) + 1:] in NEUTRAL_OPERATIONS:
+        if operation in NEUTRAL_OPERATIONS:
             # For the hooks that decide whether the reply that made this call needs the model again.
             roots = self.roots()
             call_id = request_meta.get(CLAUDE_CALL) if isinstance(request_meta, dict) else None
             marks.note_call(roots, call_id, not failed)
             if failed:
                 marks.note_failed(roots, self.caller(request_meta))
+        if bell is not None:
+            if failed:
+                self._take_down(self.caller(request_meta), bell)  # Its error is the news: answer at once.
+            else:
+                rung = self._rung(self.caller(request_meta), bell, request_id)
+                if rung is None:
+                    self._cancelled.discard(request_id)
+                    return  # The host gave up on it; it expects no answer.
+                text = rung
         if request_id in self._cancelled:
             self._cancelled.discard(request_id)
             return  # The host gave up on it; it expects no answer.
@@ -421,7 +540,7 @@ class McpServer:
                     "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": self.NAME, "version": self.VERSION},
-                    "instructions": "\n\n".join(filter(None, [self.instructions(), self.host_note()])),
+                    "instructions": self.server_instructions(),
                 }})
             elif method == "ping":
                 self.write({"jsonrpc": "2.0", "id": request_id, "result": {}})

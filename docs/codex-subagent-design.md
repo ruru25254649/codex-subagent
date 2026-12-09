@@ -93,11 +93,17 @@ A pushed event is claimed under a lock, exactly once, by the first of:
      listener per parent (a lock); it leaves without claiming anything when the host that would
      read its output is gone. In `claude -p`, where there is no later turn to wake, Claude Code
      runs the same hook synchronously, so the run does not end before the subagent reports.
-   - Codex and agy have no background hook: their `Stop` hook holds the turn while a job works
-     and continues it with the push. (Until 0.6, agy's listener was the tool call itself: start
-     and send ran as background calls, under `mcp --listen`, that completed when the subagent
-     reported. Each completed call ended a turn of its own, and they piled up with the calls;
-     0.7 dropped them.)
+   - Codex has no background hook: its `Stop` hook holds the turn while a job works and
+     continues it with the push.
+   - Neither has agy, and its hooks run within the agent loop, so a `Stop` hook that holds the
+     turn (0.7) also keeps the user from typing. From 0.8 its listeners are the calls
+     themselves again: start, send, answer and wait run as background calls (`mcp --bells`)
+     that the server leaves open and answers only to wake the parent, with next to nothing;
+     the `PreInvocation` hook brings the news. One answer per wake while subagents still work,
+     all of them together when none does, none while the parent works or before it took the
+     last news. (Until 0.6, under `mcp --listen`, each such call completed with its own
+     subagent's report, and every one woke the parent for its own turn.) The `Stop` hold
+     remains for when no call is open. See [Doorbells](agy-subagent.md#doorbells-agy).
    - A reply that only started, messaged or answered subagents ends the turn without a model
      call for the receipts (Claude Code `PostToolUse` `continue: false`, after which a
      background `PostToolUse` hook is the listener; agy `PostInvocation` `terminate`). See

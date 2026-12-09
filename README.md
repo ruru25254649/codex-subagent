@@ -95,7 +95,10 @@ $ codex-subagent send reviewer "No, skip generated files."
 `inbox`, `status`, `list`, `result`, `events`, `cancel`, `stop`, `compact`, `answer`,
 `memory-profiles`, `models`) and the same tools under `codex-subagent mcp` and `agy-subagent
 mcp` (`codex_start`, `agy_start`, ...), except `wait`: an agent never waits, so only the command
-has it, for scripts. A subagent can start subagents of either kind.
+has it, for scripts. (On agy, whose hooks cannot wake an idle agent, the start, send and answer
+calls run in the background and stay open until there is news, and `agy_wait`/`codex_wait` is
+such a call with no work: see [Doorbells](docs/agy-subagent.md#doorbells-agy).) A subagent can
+start subagents of either kind.
 
 Codex and agy also start subagents of their own (`spawn_agent`, `invoke_subagent`). A Codex
 parent asking for a Codex subagent, or an agy parent for an agy one, is told to use its own by

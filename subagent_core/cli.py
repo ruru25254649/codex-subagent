@@ -151,6 +151,8 @@ class Cli:
         mcp.add_argument("--listen", action="store_true", help=argparse.SUPPRESS)  # gone in 0.7; ignored
         mcp.add_argument("--host", choices=HOSTS,
                          help="the host that runs this server: only its own session variable may name the caller")
+        mcp.add_argument("--bells", action="store_true",
+                         help="leave start, send and answer calls open until there is news (agy runs them in the background)")
         mcp.set_defaults(json=False)
         return parser
 

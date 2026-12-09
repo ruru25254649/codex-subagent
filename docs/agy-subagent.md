@@ -44,9 +44,10 @@ On Codex, mind what the plugin's MCP entry settles:
 - `mcp --host codex`: the server takes the calling thread from each request (`_meta.threadId`).
 - Codex trusts plugin hooks by content: after updating the plugin, trust its hooks again.
 
-On agy, the plugin runs `agy-subagent mcp --host agy` with the calls in the foreground: they
-return at once, and agy's `Stop` hook keeps the turn open while a subagent works (agy has no hook
-that wakes an idle agent). An agy subagent loads your agy plugins too, so it can start agy
+On agy, the plugin runs `agy-subagent mcp --host agy --bells`, with `agy_start`, `agy_send`,
+`agy_answer` and `agy_wait` in the background (`"background": "always"`): agy has no hook that
+wakes an idle agent, so these calls stay open as doorbells and wake it when there is news (see
+[Doorbells](#doorbells-agy)). An agy subagent loads your agy plugins too, so it can start agy
 subagents of its own; each of its sessions starts one more `agy-subagent mcp` process.
 
 To update an installed plugin: `claude plugin marketplace update subagents` then
@@ -160,18 +161,48 @@ runtime puts the child's messages and final answer into the parent's context and
 | Parent is... | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | working | `PostToolUse` hook adds the push to its context after the next tool call | the same | `PreInvocation` hook adds it before the next model call |
-| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) | the same as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
+| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) | a doorbell (a start, send, answer or wait call still open in the background) is answered, which wakes the agent; the `PreInvocation` hook adds the push. With no doorbell open, as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
 | typing a new prompt | `UserPromptSubmit` hook | the same | `PreInvocation` hook |
 
 Each push is delivered exactly once, by whichever path gets there first. There is one listener
 per parent at a time, for both kinds: the hook that holds the parent's lock. The command's `wait`
-exists for scripts; the MCP server has no wait tool.
+exists for scripts; the MCP server has no wait tool, except for agy (`agy_wait`, a doorbell).
+
+### Doorbells (agy)
+
+agy runs its hooks within the agent loop: a `Stop` hook that keeps the turn open also keeps the
+user from typing, and no hook can start a model call later. What can is an MCP call that agy runs
+in the background: the model gets a placeholder at once, and when the server answers, agy tells
+the agent, which starts a model call if it is idle (or comes with its next one if it works).
+
+So under `mcp --bells` the server does the work of `agy_start`, `agy_send` and `agy_answer` at
+once but leaves the request open, as a doorbell, and answers it only to wake the parent, with a
+line that says next to nothing: the news itself comes from the `PreInvocation` hook, as always,
+for every subagent of the parent, Codex and agy alike. agy takes answers that come close together
+in one model call. The doorbells of a parent are answered:
+
+- when its subagents' updates have settled (as above), the parent is idle and has not had them
+  yet: one doorbell while a subagent still works, keeping the others for later news; all of them
+  when none does, so their answers make one wake. Not again until the parent took the news (or
+  five minutes passed);
+- all of them a few seconds after no subagent works and nothing is left to tell (the news came
+  with something the user said): none is kept open for nothing, and `agy -p` waits for every
+  background call before it exits;
+- one, saying so, before agy's time limit for a call (`timeoutSeconds`, a day).
+
+`PostInvocation` reads the step's calls from agy's transcript and ends the turn
+(`terminate`) when it made only such calls; `Stop` then lets the turn end, and the user can type
+while subagents work. If no doorbell is open while a subagent works (the user typed after the
+last one was answered), the parent is told to make one `agy_wait` call: in the news the
+`PreInvocation` hook adds, or by the `Stop` hook continuing the turn once. If it does not, the
+`Stop` hook keeps the turn open as before.
 
 ### A start is not a reason to call the model
 
-`agy_start`, `agy_send` and `agy_answer` return at once. Their receipt alone gives the parent nothing
-to do, so a reply that made only such calls, all of which succeeded, ends the turn there instead
-of calling the model again over its whole context; the parent is continued when there is news.
+`agy_start`, `agy_send` and `agy_answer` return at once (on agy they stay open as doorbells instead).
+Their receipt alone gives the parent nothing to do, so a reply that made only such calls, all of
+which succeeded, ends the turn there instead of calling the model again over its whole context;
+the parent is continued when there is news.
 A reply that also did something else, or a call that failed, goes back to the model as usual.
 
 - Claude Code: the plugin's `PostToolUse` hook on those calls reads the reply from the transcript
@@ -179,13 +210,14 @@ A reply that also did something else, or a call that failed, goes back to the mo
   noted each as done (`claudecode/toolUseId`), answers `continue: false`. No `Stop` hook runs
   after that, so a second `PostToolUse` hook, run in the background (`asyncRewake`), becomes the
   listener. Only in an interactive session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` would end.
-- agy: `PostToolUse` notes every tool call by step; `PostInvocation` answers
-  `terminationBehavior: terminate` when the model call that just ran made only such calls and
-  none failed. The `Stop` hook then holds the turn as usual.
+- agy: `PostInvocation` reads the step's tool calls from agy's transcript (`PLANNER_RESPONSE`
+  entries from `initialNumSteps` on) and answers `terminationBehavior: terminate` when the model
+  call that just ran made only such calls (and `agy_wait`, `codex_*` alike) and none failed. The
+  calls go on in the background; the `Stop` hook lets the turn end while a doorbell is open.
 - Codex: not possible (codex-cli 0.175). Its models call tools from code mode's `exec` script,
-  and `PostToolUse` fires only for the call inside it: its `continue: false` is ignored, the
-  script's output goes back to the model, and the model is called once more. (The `Stop` hook
-  does run afterwards and holds the turn as usual.)
+  and `PostToolUse` fires only for the call inside it: its `continue: false` only replaces the
+  call's output for the model, and the model is called once more. (The `Stop` hook does run
+  afterwards and holds the turn as usual.)
 
 `SUBAGENTS_NEUTRAL=0` turns this off; `SUBAGENTS_NEUTRAL=1` makes Claude Code do it outside an
 interactive session too.

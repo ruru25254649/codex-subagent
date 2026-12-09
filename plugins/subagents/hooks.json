@@ -7,18 +7,6 @@
         "timeout": 20
       }
     ],
-    "PostToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh ./hooks/hook.sh agy PostToolUse",
-            "timeout": 20
-          }
-        ]
-      }
-    ],
     "PostInvocation": [
       {
         "type": "command",
