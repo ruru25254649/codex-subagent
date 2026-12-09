@@ -28,7 +28,9 @@ them. The subagent runs in agy's `auto` mode unless you choose `plan` or `defaul
 You do not wait or poll. The subagent reports to you by itself: a question that blocks it, a
 finding, and the final answer of each turn arrive in your context marked "Updates from agy
 subagents you started". If you end your turn while a subagent is still working, the turn stays
-open until it reports, and then you continue with its update. Each update arrives once.
+open at no cost until it reports, and then you continue with its update. Each update arrives
+once, and updates that come close together arrive together. Routine progress does not reach
+you by itself; status shows the latest when you need to look.
 
 So after starting a subagent, carry on with other work, or end your turn if there is nothing
 else to do.

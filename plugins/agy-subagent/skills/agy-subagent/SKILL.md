@@ -43,7 +43,8 @@ For a long brief, pipe it: `agy-subagent start --name reviewer --memory none - <
 You do not wait, poll or sleep. The subagent reports to you by itself: a question that blocks
 it, a finding, and the final answer of each turn arrive in your context marked "Updates from
 agy subagents you started". If you have ended your turn by then, the update wakes you. Each
-update arrives once.
+update arrives once, and updates that come close together arrive together. Routine progress does
+not reach you by itself; status shows the latest when you need to look.
 
 So after starting a subagent, carry on with other work, or end your turn if there is nothing
 else to do.

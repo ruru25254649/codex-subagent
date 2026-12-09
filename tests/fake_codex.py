@@ -4,7 +4,8 @@
 It speaks the subset of the protocol codex-subagent uses and records every
 request it receives in $FAKE_CODEX_LOG. The prompt text selects behaviour:
 
-    NOTIFY:<text>   call the notify_parent dynamic tool before answering
+    NOTIFY:<text>   call the notify_parent dynamic tool before answering (kind question when the
+                    text has a "?", progress when it starts with "progress", else finding)
     APPROVAL        ask for a command approval and report the decision
     SLOW            keep the turn open until it is steered or interrupted
     COMPACT         report a context compaction
@@ -80,7 +81,7 @@ def run_turn(turn_id, prompt):
     if "NOTIFY:" in prompt:
         text = prompt.split("NOTIFY:", 1)[1].splitlines()[0].strip()
         reply = ask("item/tool/call", {"threadId": thread, "turnId": turn_id, "callId": "c1", "tool": "notify_parent",
-                                       "arguments": {"message": text, "kind": "question" if "?" in text else "progress"}})
+                                       "arguments": {"message": text, "kind": "question" if "?" in text else "progress" if text.startswith("progress") else "finding"}})
         log({"tool_reply": reply})
     if "APPROVAL" in prompt:
         reply = ask("item/commandExecution/requestApproval",

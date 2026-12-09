@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -17,7 +18,14 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 CLI = REPOSITORY / "bin" / "codex-subagent"
 
 
+STOPS = itertools.count()
+
+
 def hook(monkeypatch, capsys, host: str, event: str, payload: dict):
+    if event == "Stop":
+        # Each call is another Stop of the host, whose payload differs from the last one's (agy's
+        # executionNum, Codex's turn and last message); hooks of one Stop share theirs.
+        payload = {"stop": next(STOPS), **payload}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     assert hostpush.main(host, event) == 0
     text = capsys.readouterr().out
@@ -37,7 +45,7 @@ def test_claude_hooks_deliver_each_push_once(codex, monkeypatch, capsys):
     assert context["hookEventName"] == "PostToolUse"
     text = context["additionalContext"]
     assert text.startswith("Updates from Codex subagents you started")
-    assert f'Codex subagent {view["job"]} "checker" reports progress: tests are green' in text
+    assert f'Codex subagent {view["job"]} "checker" reports a finding: tests are green' in text
     assert "finished turn 1 (completed" in text and "echo: NOTIFY:tests are green" in text
     assert hook(monkeypatch, capsys, "claude", "UserPromptSubmit", {"session_id": "session-1"}) is None
     assert hook(monkeypatch, capsys, "claude", "Stop", {"session_id": "session-1"}) is None
@@ -118,7 +126,7 @@ def test_agy_hook_adopts_mcp_started_jobs_and_injects_their_pushes(codex, monkey
     output = hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation})
     (step,) = output["injectSteps"]
     assert set(step["systemMessage"]) == {"systemMessage"}  # agy drops a step that carries metadata.
-    assert "reports progress: found the bug" in step["systemMessage"]["systemMessage"]
+    assert "reports a finding: found the bug" in step["systemMessage"]["systemMessage"]
     assert hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation}) == {}
 
 
@@ -242,7 +250,7 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
         deadline = time.monotonic() + 15
         while "finished turn 1" not in heard and time.monotonic() < deadline:
             heard += client.tool("codex_wait", timeout_seconds=5)[0]
-        assert "reports progress: step one" in heard and "echo: NOTIFY:step one" in heard
+        assert "reports a finding: step one" in heard and "echo: NOTIFY:step one" in heard
         assert "started a new turn" in client.tool("codex_send", job="mcp-job", prompt="again")[0]
         assert "echo: again" in client.tool("codex_wait", job=job_id, timeout_seconds=10)[0]
         assert client.tool("codex_result", job=job_id) == ("echo: again", False)
@@ -353,7 +361,7 @@ def test_cli_detects_the_parent_and_waits_for_pushes(codex):
         heard += waited.stdout
         if "finished turn 1" in heard:
             break
-    assert "reports progress: from cli" in heard and "echo: NOTIFY:from cli" in heard
+    assert "reports a finding: from cli" in heard and "echo: NOTIFY:from cli" in heard
     assert run_cli("inbox", view["job"]).stdout.strip() == "No unread updates."
     assert run_cli("result", view["job"]).stdout.strip() == "echo: NOTIFY:from cli"
     assert view["job"] in run_cli("list", CLAUDE_CODE_SESSION_ID="claude-session-7").stdout
@@ -364,7 +372,7 @@ def test_cli_detects_the_parent_and_waits_for_pushes(codex):
 def test_cli_wait_times_out_with_status_3_and_errors_with_1(codex):
     view = api.start("SLOW", memory_choice="none", parent="p")
     timed_out = run_cli("wait", view["job"], "--timeout", "0.5")
-    assert timed_out.returncode == 3 and "Timed out with jobs still working" in timed_out.stdout
+    assert timed_out.returncode == 3 and "No news yet; still working" in timed_out.stdout
     missing = run_cli("status", "cx-00000000")
     assert missing.returncode == 1 and "error: unknown job" in missing.stderr
     assert json.loads(run_cli("status", "--json", "cx-00000000").stdout) == {"error": "unknown job: cx-00000000"}
@@ -480,7 +488,7 @@ def test_mcp_takes_the_parent_the_request_names_and_the_hook_confirms_it(codex, 
     codex.settle(job_id)
     # Delivered to that thread before any hook has bound the job: the request named it.
     output = hook(monkeypatch, capsys, "codex", "UserPromptSubmit", {"session_id": "thread-A"})
-    assert "reports progress: found it" in output["hookSpecificOutput"]["additionalContext"]
+    assert "reports a finding: found it" in output["hookSpecificOutput"]["additionalContext"]
     payload = {"session_id": "thread-A", "tool_name": "mcp__codex-subagent__codex_start", "tool_response": text}
     hook(monkeypatch, capsys, "codex", "PostToolUse", payload)
     record = store.Job(job_id).read()

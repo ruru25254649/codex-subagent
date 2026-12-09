@@ -27,6 +27,7 @@ import time
 import traceback
 from pathlib import Path
 
+from subagent_core import notify
 from subagent_core.worker import Stop, child_environment, clip
 
 from . import __version__, memory
@@ -50,11 +51,7 @@ watching this session; every user message comes from the parent.
 
 - The final message of each turn is delivered to the parent automatically. Make it complete and
   self-contained: the parent sees nothing else from the turn, not your commands or their output.
-- `notify_parent` (MCP server `agy-subagent`) sends the parent a message before the turn ends. Use
-  it for a milestone it is waiting on, a finding it should act on now, or a question that blocks
-  you. It does not end your turn. A reply, if one comes, arrives as a new user message while you
-  keep working.
-"""
+""" + notify.NOTE_BULLET.replace("`notify_parent`", "`notify_parent` (MCP server `agy-subagent`)", 1) + "\n"
 
 STATUS_OF_STOP_REASON = {
     "end_turn": "completed",
@@ -262,9 +259,9 @@ class Worker:
                 self.configure(command.get("model"), command.get("effort"), None)
             except Stop as refused:
                 # A bad setting refuses this message, not the job.
-                self.job.update(status="running" if self.queue else "idle")
                 self.job.append_event("rejected", push=True, error=refused.error,
                                       prompt=str(command.get("prompt") or "")[:300])
+                self.job.update(status="running" if self.queue else "idle")  # After the push, as in finish_turn.
                 self.idle_since = time.monotonic()
                 return
             # A later resume sets the session up as it is now, not as it was started.
@@ -351,12 +348,13 @@ class Worker:
         shown, clipped = clip(text, FINAL_PUSH_LIMIT)
         last = {"turn": self.turn_number, "status": status, "final_path": str(path), "error": self.turn_error,
                 "duration_s": duration}
-        # A queued message starts on the next tick; the job is not idle in between.
-        self.job.update(status=next_status, last=last, usage=self.usage)
+        # The push first: a listener that sees the job stop working must find its report already there.
         self.job.append_event(
             "turn_completed", push=True, turn=self.turn_number, status=status, final=shown, truncated=clipped,
             final_path=str(path), error=self.turn_error, usage=self.usage, duration_s=duration,
         )
+        # A queued message starts on the next tick; the job is not idle in between.
+        self.job.update(status=next_status, last=last, usage=self.usage)
         self.check_memory()
 
     def check_memory(self) -> None:
@@ -578,12 +576,12 @@ class Worker:
             if self.acp is not None:
                 self.acp.close()
             was_running = self.turn_kind is not None
-            self.job.update(status=status, error=error, usage=self.usage, pid=None)
-            if status == "failed":
+            if status == "failed":  # The push first, as in finish_turn.
                 self.job.append_event("failed", push=True, error=error, during_turn=was_running)
-            elif status == "stopped":
+            self.job.update(status=status, error=error, usage=self.usage, pid=None)
+            if status == "stopped":
                 self.job.append_event("stopped")
-            else:
+            elif status != "failed":
                 self.job.append_event("detached")
 
 

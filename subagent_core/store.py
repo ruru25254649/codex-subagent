@@ -8,11 +8,13 @@ any of them can be restarted:
     <state>/jobs/<job>/events.jsonl    append-only journal, one numbered event per line
     <state>/jobs/<job>/events.seq      last event number (more than one process may append)
     <state>/jobs/<job>/delivered.json  highest pushed event already given to the parent
+    <state>/jobs/<job>/pushed.json     highest pushed event so far (a cheap check for news)
     <state>/jobs/<job>/commands/       requests for the worker (turn, interrupt, answer, stop)
     <state>/jobs/<job>/turns/<n>.md    full final answer of turn n
     <state>/jobs/<job>/worker.lock     held (flock) while the worker lives
     <state>/parents/<parent>/<job>     index: jobs started by one parent agent (once it is sure)
     <state>/claims/<parent>.json       start calls of a parent whose job is not bound to it yet
+    <state>/listeners/<parent>.*       who listens for a parent at a Stop, and which Stop was answered
 
 Each kind of subagent subclasses `Job` with its own job ID prefix and state directory.
 """
@@ -44,6 +46,7 @@ INDEXED_PROVISIONAL = (CALLER_REPORTED,)   # trusted enough for its pushes to be
 
 # `live` in job.json: a summary kept up to date with every event, so a monitor need not read the journal.
 LIVE_TEXT = 100
+PROGRESS_TEXT = 300
 EDGES = ("created", "send", "notify", "turn_completed")   # what passes between parent and subagent
 TOOL_EVENTS = ("command", "tool")
 COMPACTION_EVENTS = ("compacted",)
@@ -131,6 +134,7 @@ def _live(live: object, event: dict) -> dict[str, object]:
     value = dict(live) if isinstance(live, dict) else {"compacts": 0, "tool_calls": 0}
     kind = event.get("type")
     value["last_event_at"] = event.get("at")
+    value["last_seq"] = event.get("seq")
     value["last_event"] = summary(event)
     if kind in EDGES:
         value["last_edge"] = value["last_event"]
@@ -138,7 +142,16 @@ def _live(live: object, event: dict) -> dict[str, object]:
         value["compacts"] = int(value.get("compacts") or 0) + 1
     if kind in TOOL_EVENTS:
         value["tool_calls"] = int(value.get("tool_calls") or 0) + 1
+    if kind == "notify" and event.get("kind") == "progress":
+        text = " ".join(str(event.get("message") or "").split())
+        value["last_progress"] = text if len(text) <= PROGRESS_TEXT else text[: PROGRESS_TEXT - 1] + "\u2026"
+        value["last_progress_at"] = event.get("at")
     return value
+
+
+def urgent(event: dict) -> bool:
+    """A pushed event that blocks the subagent until the parent decides: delivered without delay."""
+    return (event.get("type") == "notify" and event.get("kind") == "question") or event.get("type") == "approval_request"
 
 
 def parent_key(parent: str) -> str:
@@ -347,6 +360,8 @@ class Job:
                 handle.write(json.dumps(event, ensure_ascii=False) + "\n")
             with open(counter, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as handle:
                 handle.write(str(seq))
+            if push:
+                _write_json(self.dir / "pushed.json", {"seq": seq, "at": event["at"]})
             self._note_live(event)
             return event
 
@@ -394,7 +409,22 @@ class Job:
         value = _read_json(self.dir / "delivered.json")
         return int(value.get("seq", 0)) if isinstance(value, dict) else 0
 
+    def last_pushed(self) -> int:
+        """Number of the latest pushed event, without reading the journal (a job from before
+        `pushed.json` existed is read once)."""
+        value = _read_json(self.dir / "pushed.json")
+        if isinstance(value, dict):
+            return int(value.get("seq", 0))
+        pushed = [int(event["seq"]) for event in self.events(push_only=True)]
+        return pushed[-1] if pushed else 0
+
+    def has_news(self) -> bool:
+        """Something pushed that the parent has not been given: two small files, no journal."""
+        return self.last_pushed() > self.delivered()
+
     def pending_pushes(self) -> list[dict[str, object]]:
+        if not self.has_news():
+            return []
         return self.events(self.delivered(), push_only=True)
 
     def claim_pushes(self) -> list[dict[str, object]]:

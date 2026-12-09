@@ -26,6 +26,9 @@ def job_text(view: dict) -> str:
         lines.append(f"  error: {view['error']}")
     if view.get("meta"):
         lines.append("  meta: " + ", ".join(f"{key}={value}" for key, value in view["meta"].items()))
+    live = view.get("live") or {}
+    if live.get("last_progress"):
+        lines.append(f"  progress ({live.get('last_progress_at')}): {live['last_progress']}")
     if view.get("undelivered_pushes"):
         lines.append(f"  {view['undelivered_pushes']} update(s) not read yet")
     for key in ("note", "delivery"):
@@ -39,9 +42,10 @@ def wait_text(value: dict) -> str:
     lines += [job_text(view) for view in value.get("jobs") or []]
     working = value.get("working") or []
     if value.get("reason") == "timeout":
-        lines.append("Timed out with jobs still working: " + ", ".join(working) + ". Wait again to keep listening.")
+        lines.append("No news yet; still working: " + ", ".join(working) + ". You need not wait again: end your "
+                     "turn, and the next update reaches you by itself.")
     elif working:
-        lines.append("Still working: " + ", ".join(working) + ". Wait again to hear the next update.")
+        lines.append("Still working: " + ", ".join(working) + ". Their next updates reach you by themselves.")
     return "\n".join(lines)
 
 

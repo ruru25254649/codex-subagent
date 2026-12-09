@@ -2,7 +2,7 @@
   "name": "agy-subagent",
   "displayName": "agy Subagent",
   "description": "Delegate work to another Antigravity (agy) running as a background subagent, with the model, thinking level, execution mode and workspace memory you choose for it, and hear what it pushes back.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "keywords": [
     "antigravity",
     "agy",

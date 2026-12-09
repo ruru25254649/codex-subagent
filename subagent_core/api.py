@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import family as families
 from .store import ACTIVE_STATUSES, Job, StoreError
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +64,8 @@ def meta_pairs(pairs: list[str] | None) -> dict[str, str]:
 class Api:
     Job: type[Job] = Job
     TITLE = "subagent"            # how the parent is told about it: "Codex", "agy"
+    COMMAND = "subagent"          # the CLI, e.g. codex-subagent
+    ENV_PREFIX = "SUBAGENT"       # of the kind's environment variables, e.g. CODEX_SUBAGENT
     WORKER = ""                   # module that runs one job, e.g. "codex_subagent.worker"
     PARENT_ENV = ""               # explicit parent ID, e.g. CODEX_SUBAGENT_PARENT; its host in HOST_ENV
     HOST_ENV = ""
@@ -218,6 +221,9 @@ class Api:
         if kind == "send":
             return f"was sent ({event.get('delivery')}): {event.get('prompt')}"
         return f"{kind}: " + ", ".join(f"{k}={v}" for k, v in event.items() if k not in ("seq", "at", "type", "push"))
+
+    def header(self) -> str:
+        return f"Updates from {self.TITLE} subagents you started (delivered once, by {self.COMMAND}):\n"
 
     def render_pushes(self, pushes: list[dict]) -> str:
         """Pushed events of one or more jobs as one message for the parent."""
@@ -409,31 +415,54 @@ class Api:
             "active": [job.id for job in jobs if job.effective_status() in ACTIVE_STATUSES[:2]],
         }
 
-    def wait(self, job_id: str | None = None, *, parent: str | None = None, timeout: float = 0,
-             poll: float = 0.25) -> dict[str, object]:
-        """Block until a subagent pushes something, or until none of the jobs is working any more.
+    def family(self, jobs: list[Job], parent: str | None = None) -> "families.Family":
+        """`jobs` and every other subagent, of any kind, of the parents they belong to."""
+        parents = {parent} if parent else set()
+        for job in jobs:
+            try:
+                parents.add(str(job.read().get("parent") or ""))
+            except StoreError:
+                continue
+        return families.Family(parents, families.apis(self), pinned=[(self, job) for job in jobs])
 
-        Each pushed event is returned once, here or through a host hook, whichever asks first.
-        `timeout` 0 waits without limit.
+    def wait(self, job_id: str | None = None, *, parent: str | None = None, timeout: float = 0,
+             poll: float = 0.1, jobs: list[str] | None = None, defer: bool = False) -> dict[str, object]:
+        """Block until the parent's subagents have something for it, or until the jobs waited on
+        stop working.
+
+        What comes back is everything the parent's subagents of every kind have pushed and not
+        delivered yet (each event once, here or through a host hook): `pushes` of this kind,
+        `other_kinds` by command (`agy-subagent`: [...]), all in `text`, after updates have settled
+        (see `subagent_core.family`). With `job_id` the wait ends when that job is no longer
+        working, else when none is. `defer` lets other channels deliver first. `timeout` 0 waits
+        without limit.
         """
-        deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
+        selected = [self._job(job) for job in jobs] if jobs is not None else self._selected(job_id, parent)
+        family = self.family(selected, None if job_id or jobs is not None else parent)
+        mine = {job.id for job in selected}
+        ended: list[str] = []
+
+        def stay(members: list, working: list[str]) -> bool:
+            if not (mine & set(working) if job_id else working):
+                ended.append("no job is working")
+                return False
+            return True
+
         with contextlib.ExitStack() as marks:
-            marked: set[str] = set()
-            while True:
-                jobs = self._selected(job_id, parent)
-                for job in jobs:
-                    if job.id not in marked:
-                        marks.enter_context(job.listening())
-                        marked.add(job.id)
-                pushes = self._claim(jobs, peek=False)
-                working = [job.id for job in jobs if job.effective_status() in ("starting", "running")]
-                if pushes or not working or (deadline is not None and time.monotonic() >= deadline):
-                    reason = "push" if pushes else ("timeout" if working else "no job is working")
-                    return {
-                        "reason": reason, "pushes": pushes, "text": self.render_pushes(pushes),
-                        "working": working, "jobs": [self._view(job) for job in jobs],
-                    }
-                time.sleep(poll)
+            for job in selected:
+                marks.enter_context(job.listening())
+            batches = family.listen(
+                timeout if timeout and timeout > 0 else float("inf"), quiet=families.settle_seconds(self.ENV_PREFIX),
+                stay=stay, poll=poll, defer=lambda working: defer and bool(mine & set(working)),
+            )
+        working = family.working()
+        reason = "push" if batches else (ended[0] if ended else "timeout")
+        own = [push for api, pushes in batches if api is self for push in pushes]
+        others = {api.COMMAND: pushes for api, pushes in batches if api is not self}
+        return {
+            "reason": reason, "pushes": own, "other_kinds": others, "text": families.render(batches, headers=False),
+            "working": working, "jobs": [self._view(job) for job in selected],
+        }
 
     def status(self, job_id: str) -> dict[str, object]:
         return self._view(self._job(job_id))

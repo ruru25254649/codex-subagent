@@ -55,9 +55,9 @@ MCP tools (`codex-subagent mcp`, used by the Codex and agy plugins).
 |---|---|---|---|
 | start | `start --name N PROMPT [options]` | `codex_start` | Start a subagent; returns at once (or, under `mcp --listen`, stays open in the background until it reports) |
 | send | `send JOB PROMPT [--queue] [--model M] [--effort E]` | `codex_send` | Steer the running turn, or start the next turn of the same thread, switching model or effort from then on (under `mcp --listen`, stays open until the next report when nothing else is listening) |
-| wait | `wait [JOB] [--timeout S]` | `codex_wait` | Optional: block until the next push, or until no job is working |
+| wait | `wait [JOB] [--timeout S]` | `codex_wait` | Optional: block until the parent's subagents have news, or until no job is working |
 | inbox | `inbox [JOB] [--peek]` | | Unread pushes, without waiting |
-| status / list | `status JOB`, `list [--all]` | `codex_status` | State, model, context usage, unread pushes |
+| status / list | `status JOB`, `list [--all]` | `codex_status` | State, model, context usage, latest progress, unread pushes |
 | result | `result JOB [--turn N]` | `codex_result` | Full final answer of a turn |
 | events | `events JOB [--after N]` | `codex_events` | The job's journal: messages, commands, file changes, compactions |
 | cancel / stop | `cancel JOB`, `stop JOB` | `codex_cancel`, `codex_stop` | Interrupt the turn / end the Codex process (the thread stays resumable) |
@@ -104,7 +104,8 @@ $ codex-subagent send perf "Yes, delete it."
 A subagent *pushes* these events to its parent:
 
 - the final answer of each turn, with context usage;
-- a call of its `notify_parent` tool: a question that blocks it, a finding, progress;
+- a call of its `notify_parent` tool: a question that blocks it, or a finding the parent must act
+  on now (progress notes are only recorded; see below);
 - an approval request or question (jobs started with `--approvals ask`);
 - a failure of the job.
 
@@ -128,6 +129,32 @@ Each push is delivered exactly once, by whichever path gets there first. `wait`
 (`codex_wait`) still exists for scripts and for hosts without the plugin; with the plugin it
 is not needed.
 
+### What wakes the parent, and when
+
+Waking a parent costs it a whole step over its full context, so only what it must act on does:
+
+- `notify_parent` takes a `kind`. `question` (the subagent is blocked until the parent decides)
+  and `finding` (the parent must act on it now) are pushed. `progress` is not: it is recorded in
+  the journal and shown by `status` as the job's latest progress (`live.last_progress`), for the
+  parent or a monitor to look at, and never interrupts the parent. A subagent that sends more
+  than three in one turn is told to stop.
+- Updates that come close together wake the parent once. While a subagent of the parent is still
+  working, an update is held until none has come for `CODEX_SUBAGENT_SETTLE` seconds (default 5), and
+  at most 30 seconds after the first. A question or an approval request goes at once, and so does
+  everything when no subagent is working any more.
+- Whatever wakes the parent (a hook, a background call, `wait`) brings everything there is from
+  all the parent's subagents, Codex and agy alike, so a report is never held up behind a
+  subagent of the other kind that is still working. One hook answers each `Stop` for both kinds:
+  the first to take the parent's lock, once per `Stop` even on a host that runs its hooks one
+  after another.
+- On agy every background call that completes wakes the agent, so the call that delivers brings
+  the updates of the other jobs too, and a call whose job's update went that way ends with it.
+  A call whose job is still working keeps listening.
+- `codex_wait` is for scripts and hosts without the plugin. It waits at least 60 seconds (by default
+  1800; under `mcp --listen`, until there is news), and when nothing came it tells the agent to
+  end its turn rather than wait again. Status asked for again within two minutes with nothing new
+  says not to poll.
+
 Why the two hosts differ: Claude Code can wake an agent from a background hook, and a process
 started by one of its shell commands outlives the command, so there the CLI is enough. agy
 kills what a shell command leaves behind, puts a command in the background only when the
@@ -139,10 +166,12 @@ until the next report.
 
 Jobs know their parent. The CLI takes `--parent`, else the host's session variable
 (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server
-takes, in this order: `CODEX_SUBAGENT_PARENT`; the conversation the request names in its `_meta` (Codex
-sends `threadId`); the session variable of the host given with `mcp --host`, from its own
-environment (another host's variable, inherited from further up, is ignored); else a placeholder
-`mcp-<pid>-<hex>`. All but the first are provisional, marked `parent_provisional` (`call`,
+takes, in this order: `CODEX_SUBAGENT_PARENT`; the conversation the request names in its `_meta` (agy
+sends `antigravity.google/conversation_id`, Codex `threadId`); the session variable of the host
+given with `mcp --host`, from its own environment (another host's variable, inherited from further
+up, is ignored); else a placeholder `mcp-<pid>-<hex>`. agy's names the calling conversation
+itself, so a job agy starts has its real parent from the moment it exists. All the others but
+the variable are provisional, marked `parent_provisional` (`call`,
 `environment` or `placeholder`) in the job record, until the host's `PostToolUse` hook sees the
 start call and binds the job to the calling conversation. The hook replaces a provisional parent
 and never one that is not. Updates reach a provisional parent before that only when the request

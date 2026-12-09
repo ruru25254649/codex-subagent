@@ -32,9 +32,10 @@ afterwards.
 `codex_start` runs in the background: the call returns when the subagent reports, not when it
 starts. You do not wait or poll. Carry on with other work, or finish your reply if there is
 nothing else to do; you are woken with the subagent's report: a question that blocks it, a
-finding, or its final answer. Each update arrives once. A long-running `codex_start` or
-`codex_send` call means the subagent is still working: do not cancel it. `codex_status` or
-`codex_events` with its name shows its progress.
+finding, or its final answer, together with any other update your subagents have. Routine
+progress does not wake you. A long-running `codex_start` or `codex_send` call means the subagent is
+still working: do not cancel it. `codex_status` with its name shows its latest progress when you
+need to look; do not poll it.
 
 ## Continue
 

@@ -72,9 +72,9 @@ MCP tools (`agy-subagent mcp`, used by the Codex and agy plugins).
 |---|---|---|---|
 | start | `start --name N --memory M PROMPT [options]` | `agy_start` | Start a subagent; returns at once (or, under `mcp --listen`, stays open in the background until it reports). Its reports reach the parent by themselves |
 | send | `send JOB PROMPT [--queue] [--model M] [--effort E]` | `agy_send` | Join the running turn, or start the next turn of the same agy conversation, switching model or effort from then on (under `mcp --listen`, stays open until the next report when nothing else is listening) |
-| wait | `wait [JOB] [--timeout S]` | `agy_wait` | Optional: block until the next push, or until no job is working |
+| wait | `wait [JOB] [--timeout S]` | `agy_wait` | Optional: block until the parent's subagents have news, or until no job is working |
 | inbox | `inbox [JOB] [--peek]` | | Unread pushes, without waiting |
-| status / list | `status JOB`, `list [--all]` | `agy_status` | State, model, memory, context usage, unread pushes |
+| status / list | `status JOB`, `list [--all]` | `agy_status` | State, model, memory, context usage, latest progress, unread pushes |
 | result | `result JOB [--turn N]` | `agy_result` | Full final answer of a turn |
 | events | `events JOB [--after N]` | `agy_events` | The job's journal: messages, tool calls, plans, memory |
 | cancel / stop | `cancel JOB`, `stop JOB` | `agy_cancel`, `agy_stop` | Interrupt the turn / end the agy process (the conversation stays resumable) |
@@ -143,7 +143,8 @@ transcript for the injected profile and pushes a warning if it is missing.
 A subagent *pushes* these events to its parent:
 
 - the final answer of each turn, with context usage;
-- a call of its `notify_parent` tool: a question that blocks it, a finding, progress;
+- a call of its `notify_parent` tool: a question that blocks it, or a finding the parent must act
+  on now (progress notes are only recorded; see below);
 - a permission request (jobs started with `--approvals ask`);
 - a failure of the job, and a memory warning.
 
@@ -165,12 +166,40 @@ working or ends its turn; it is never asked to wait, poll, or leave a listener r
 Each push is delivered exactly once, by whichever path gets there first. `wait` (`agy_wait`)
 still exists for scripts and for hosts without the plugin.
 
+### What wakes the parent, and when
+
+Waking a parent costs it a whole step over its full context, so only what it must act on does:
+
+- `notify_parent` takes a `kind`. `question` (the subagent is blocked until the parent decides)
+  and `finding` (the parent must act on it now) are pushed. `progress` is not: it is recorded in
+  the journal and shown by `status` as the job's latest progress (`live.last_progress`), for the
+  parent or a monitor to look at, and never interrupts the parent. A subagent that sends more
+  than three in one turn is told to stop.
+- Updates that come close together wake the parent once. While a subagent of the parent is still
+  working, an update is held until none has come for `AGY_SUBAGENT_SETTLE` seconds (default 5), and
+  at most 30 seconds after the first. A question or an approval request goes at once, and so does
+  everything when no subagent is working any more.
+- Whatever wakes the parent (a hook, a background call, `wait`) brings everything there is from
+  all the parent's subagents, Codex and agy alike, so a report is never held up behind a
+  subagent of the other kind that is still working. One hook answers each `Stop` for both kinds:
+  the first to take the parent's lock, once per `Stop` even on a host that runs its hooks one
+  after another.
+- On agy every background call that completes wakes the agent, so the call that delivers brings
+  the updates of the other jobs too, and a call whose job's update went that way ends with it.
+  A call whose job is still working keeps listening.
+- `agy_wait` is for scripts and hosts without the plugin. It waits at least 60 seconds (by default
+  1800; under `mcp --listen`, until there is news), and when nothing came it tells the agent to
+  end its turn rather than wait again. Status asked for again within two minutes with nothing new
+  says not to poll.
+
 Jobs know their parent. The CLI takes `--parent`, else the host's session variable
 (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server
-takes, in this order: `AGY_SUBAGENT_PARENT`; the conversation the request names in its `_meta` (Codex
-sends `threadId`); the session variable of the host given with `mcp --host`, from its own
-environment (another host's variable, inherited from further up, is ignored); else a placeholder
-`mcp-<pid>-<hex>`. All but the first are provisional, marked `parent_provisional` (`call`,
+takes, in this order: `AGY_SUBAGENT_PARENT`; the conversation the request names in its `_meta` (agy
+sends `antigravity.google/conversation_id`, Codex `threadId`); the session variable of the host
+given with `mcp --host`, from its own environment (another host's variable, inherited from further
+up, is ignored); else a placeholder `mcp-<pid>-<hex>`. agy's names the calling conversation
+itself, so a job agy starts has its real parent from the moment it exists. All the others but
+the variable are provisional, marked `parent_provisional` (`call`,
 `environment` or `placeholder`) in the job record, until the host's `PostToolUse` hook sees the
 start call and binds the job to the calling conversation. The hook replaces a provisional parent
 and never one that is not. Updates reach a provisional parent before that only when the request

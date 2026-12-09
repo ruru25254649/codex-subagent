@@ -5,7 +5,8 @@
 message it receives in $FAKE_AGY_LOG. Sessions are kept in $FAKE_AGY_SESSIONS so a new process
 can resume them. The prompt text selects behaviour:
 
-    NOTIFY:<text>   start the session's MCP servers and call notify_parent before answering
+    NOTIFY:<text>   start the session's MCP servers and call notify_parent before answering (kind
+                    question when the text has a "?", progress when it starts with "progress", else finding)
     APPROVAL        ask for permission and report the outcome
     SLOW            keep the turn open until it is steered or cancelled
     HANG            keep the turn open and ignore a cancel
@@ -101,7 +102,7 @@ def call_notify(text):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "notify_parent", "arguments": {
-            "message": text, "kind": "question" if "?" in text else "progress"}}},
+            "message": text, "kind": "question" if "?" in text else "progress" if text.startswith("progress") else "finding"}}},
     ):
         process.stdin.write(json.dumps(message) + "\n")
         process.stdin.flush()

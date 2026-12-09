@@ -21,6 +21,8 @@ MODES = ("default", "accept-edits", "auto", "plan")
 class AgyApi(Api):
     Job = Job
     TITLE = "agy"
+    COMMAND = "agy-subagent"
+    ENV_PREFIX = "AGY_SUBAGENT"
     WORKER = "agy_subagent.worker"
     PARENT_ENV = "AGY_SUBAGENT_PARENT"
     HOST_ENV = "AGY_SUBAGENT_HOST"

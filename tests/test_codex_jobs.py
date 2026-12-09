@@ -147,8 +147,8 @@ def test_subagent_pushes_before_its_turn_ends(codex):
     first = api.wait(view["job"], timeout=10)
     assert first["reason"] == "push" and first["working"] == [view["job"]]
     assert [(p["event"]["type"], p["event"]["kind"], p["event"]["message"]) for p in first["pushes"]] == [
-        ("notify", "progress", "halfway there")]
-    assert "reports progress: halfway there" in first["text"]
+        ("notify", "finding", "halfway there")]
+    assert "reports a finding: halfway there" in first["text"]
     assert api.inbox(job_id=view["job"])["pushes"] == []  # Each push is delivered once.
     assert api.send(view["job"], "carry on")["delivery"] == "steered the running turn"
     (done,) = finish(view["job"])

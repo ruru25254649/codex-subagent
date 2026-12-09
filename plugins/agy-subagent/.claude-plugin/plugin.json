@@ -1,5 +1,5 @@
 {
   "name": "agy-subagent",
   "description": "Delegate work to Antigravity (agy) running as a background subagent with the workspace memory you choose for it, and hear what it pushes back.",
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

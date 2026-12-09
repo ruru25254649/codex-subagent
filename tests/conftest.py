@@ -27,6 +27,7 @@ def codex(tmp_path, monkeypatch):
     log = tmp_path / "codex-requests.jsonl"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("CODEX_SUBAGENT_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("CODEX_SUBAGENT_SETTLE", "0.2")  # tests that settle set their own
     monkeypatch.setenv("CODEX_SUBAGENT_CODEX_BIN", str(REPOSITORY / "tests" / "fake_codex.py"))
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     monkeypatch.setenv("FAKE_CODEX_THREADS", str(tmp_path / "threads"))
@@ -87,13 +88,14 @@ AGY_CLEARED = (
 def agy(tmp_path, monkeypatch):
     """An isolated machine: its own home, a fake agy and a fake `mem`, an empty job store."""
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)  # Also used next to the `codex` fixture, for parents with both kinds.
     workdir = tmp_path / "work"
-    workdir.mkdir()
+    workdir.mkdir(exist_ok=True)
     log = tmp_path / "agy-requests.jsonl"
     mem_log = tmp_path / "mem-calls.jsonl"
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("AGY_SUBAGENT_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("AGY_SUBAGENT_STATE", str(tmp_path / "agy-state"))
+    monkeypatch.setenv("AGY_SUBAGENT_SETTLE", "0.2")  # tests that settle set their own
     monkeypatch.setenv("AGY_SUBAGENT_AGY_BIN", str(REPOSITORY / "tests" / "fake_agy.py"))
     monkeypatch.setenv("AGY_SUBAGENT_MEM_BIN", str(REPOSITORY / "tests" / "fake_mem.py"))
     monkeypatch.setenv("FAKE_AGY_LOG", str(log))

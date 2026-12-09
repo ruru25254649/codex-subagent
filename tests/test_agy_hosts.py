@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -19,7 +20,14 @@ PLUGIN = REPOSITORY / "plugins" / "agy-subagent"
 AGY_PLUGIN = REPOSITORY / "plugins" / "agy-subagent-agy"
 
 
+STOPS = itertools.count()
+
+
 def hook(monkeypatch, capsys, host: str, event: str, payload: dict):
+    if event == "Stop":
+        # Each call is another Stop of the host, whose payload differs from the last one's (agy's
+        # executionNum, Codex's turn and last message); hooks of one Stop share theirs.
+        payload = {"stop": next(STOPS), **payload}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     assert hostpush.main(host, event) == 0
     text = capsys.readouterr().out
@@ -45,7 +53,7 @@ def test_claude_hooks_deliver_each_push_once(agy, monkeypatch, capsys):
     assert context["hookEventName"] == "PostToolUse"
     text = context["additionalContext"]
     assert text.startswith("Updates from agy subagents you started")
-    assert f'agy subagent {view["job"]} "checker" reports progress: tests are green' in text
+    assert f'agy subagent {view["job"]} "checker" reports a finding: tests are green' in text
     assert "finished turn 1 (completed" in text and "echo: NOTIFY:tests are green" in text
     assert hook(monkeypatch, capsys, "claude", "UserPromptSubmit", {"session_id": "session-1"}) is None
 
@@ -117,7 +125,7 @@ def test_codex_hook_adopts_mcp_started_jobs_and_adds_their_pushes(agy, monkeypat
     output = hook(monkeypatch, capsys, "codex", "PostToolUse", payload)
     assert api.status(view["job"])["parent"] == session
     assert output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
-    assert "reports progress: found the bug" in output["hookSpecificOutput"]["additionalContext"]
+    assert "reports a finding: found the bug" in output["hookSpecificOutput"]["additionalContext"]
     assert hook(monkeypatch, capsys, "codex", "UserPromptSubmit", {"session_id": session}) is None
 
 
@@ -176,14 +184,18 @@ def test_agy_hooks_bind_a_start_call_and_deliver_its_pushes(agy, monkeypatch, ca
     assert api.status(first["job"])["parent"] == api.status(second["job"])["parent"] == conversation
     (step,) = hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation})["injectSteps"]
     text = step["systemMessage"]["systemMessage"]
-    assert text.startswith("Updates from agy subagents you started") and "reports progress: found the bug" in text
+    assert text.startswith("Updates from agy subagents you started") and "reports a finding: found the bug" in text
     assert hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation}) == {}
 
 
 def test_agy_stop_holds_the_turn_only_for_a_subagent_no_call_waits_on(agy, monkeypatch, capsys):
     conversation = "bbbbbbbb-2222-3333-4444-555555555555"
-    stop = {"conversationId": conversation, "terminationReason": "NO_TOOL_CALL"}
-    assert hook(monkeypatch, capsys, "agy", "Stop", stop) == {"decision": "stop"}  # No jobs.
+    stops = iter(range(100))
+
+    def stop() -> dict:  # agy numbers its Stops; every hook of one Stop gets the same payload
+        return {"conversationId": conversation, "terminationReason": "NO_TOOL_CALL", "executionNum": next(stops)}
+
+    assert hook(monkeypatch, capsys, "agy", "Stop", stop()) == {"decision": "stop"}  # No jobs.
     view = start("SLOW", parent=conversation)
     agy.settle(view["job"], "running")
     monkeypatch.setenv("AGY_SUBAGENT_LISTEN", "30")
@@ -197,14 +209,14 @@ def test_agy_stop_holds_the_turn_only_for_a_subagent_no_call_waits_on(agy, monke
     listener.start()
     time.sleep(0.3)
     began = time.monotonic()
-    assert hook(monkeypatch, capsys, "agy", "Stop", stop) == {"decision": "stop"}  # The call brings the report.
+    assert hook(monkeypatch, capsys, "agy", "Stop", stop()) == {"decision": "stop"}  # The call brings the report.
     assert time.monotonic() - began < 3
     release.set()
     listener.join()
     monkeypatch.setenv("AGY_SUBAGENT_LISTEN", "20")
     sender = threading.Timer(1.0, lambda: api.send(view["job"], "finish now"))
     sender.start()
-    output = hook(monkeypatch, capsys, "agy", "Stop", stop)  # Nothing listens now: the hook keeps the turn.
+    output = hook(monkeypatch, capsys, "agy", "Stop", stop())  # Nothing listens now: the hook keeps the turn.
     sender.join()
     assert output["decision"] == "continue" and "steered: finish now" in output["reason"]
     cancelled = {"conversationId": conversation, "terminationReason": "USER_CANCELED"}
@@ -358,7 +370,7 @@ def test_mcp_server_starts_waits_and_continues_a_job(agy):
         deadline = time.monotonic() + 15
         while "finished turn 1" not in heard and time.monotonic() < deadline:
             heard += client.tool("agy_wait", timeout_seconds=5)[0]
-        assert "reports progress: step one" in heard and "echo: NOTIFY:step one" in heard
+        assert "reports a finding: step one" in heard and "echo: NOTIFY:step one" in heard
         assert "started a new turn" in client.tool("agy_send", job="mcp-job", prompt="again")[0]
         assert "echo: again" in client.tool("agy_wait", job=job_id, timeout_seconds=10)[0]
         assert client.tool("agy_result", job=job_id) == ("echo: again", False)
@@ -468,7 +480,7 @@ def test_cli_detects_the_parent_and_waits_for_pushes(agy):
         heard += waited.stdout
         if "finished turn 1" in heard:
             break
-    assert "reports progress: from cli" in heard and "echo: NOTIFY:from cli" in heard
+    assert "reports a finding: from cli" in heard and "echo: NOTIFY:from cli" in heard
     assert run_cli("inbox", view["job"]).stdout.strip() == "No unread updates."
     assert run_cli("result", "cli", CLAUDE_CODE_SESSION_ID="claude-session-7").stdout.strip() == "echo: NOTIFY:from cli"
     assert view["job"] in run_cli("list", CLAUDE_CODE_SESSION_ID="claude-session-7").stdout
@@ -488,7 +500,7 @@ def test_cli_takes_the_prompt_after_options(agy):
 def test_cli_wait_times_out_with_status_3_and_errors_with_1(agy):
     view = start("SLOW", parent="p")
     timed_out = run_cli("wait", view["job"], "--timeout", "0.5")
-    assert timed_out.returncode == 3 and "Timed out with jobs still working" in timed_out.stdout
+    assert timed_out.returncode == 3 and "No news yet; still working" in timed_out.stdout
     missing = run_cli("status", "ag-00000000")
     assert missing.returncode == 1 and "error: unknown job" in missing.stderr
     assert json.loads(run_cli("status", "--json", "ag-00000000").stdout) == {"error": "unknown job: ag-00000000"}

@@ -70,6 +70,8 @@ def parse_tokens(value: object) -> int | None:
 class CodexApi(Api):
     Job = Job
     TITLE = "Codex"
+    COMMAND = "codex-subagent"
+    ENV_PREFIX = "CODEX_SUBAGENT"
     WORKER = "codex_subagent.worker"
     PARENT_ENV = "CODEX_SUBAGENT_PARENT"
     HOST_ENV = "CODEX_SUBAGENT_HOST"

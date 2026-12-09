@@ -14,8 +14,10 @@ parent's own [memory-framework](https://github.com/platelett/memory-framework) v
 configuration), an auto-compact threshold and a service tier (standard unless asked otherwise);
 agy subagents an execution mode.
 
-A subagent's questions, progress notes and final answers reach the parent by themselves: the
-host's hooks deliver them into the parent's context, and wake a parent that has gone idle. The
+A subagent's questions, important findings and final answers reach the parent by themselves:
+the host's hooks deliver them into the parent's context, and wake a parent that has gone idle.
+Routine progress is only recorded, for `status` to show; it never interrupts the parent. Updates
+that come close together, from any of the parent's subagents of either kind, wake it once. The
 parent never has to poll; `send` answers or redirects a subagent while it works.
 
 Python 3.11+, standard library only.

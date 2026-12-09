@@ -12,6 +12,11 @@ own subagents:
   either: there the background tool call that started or messaged the subagent brings back its
   report, and `Stop` holds the turn open only for a working subagent that no call is waiting on.
 
+A Stop is answered for all the parent's subagents of every kind, by one hook: the first that
+takes the parent's listener lock, and only once per Stop (hosts that run their Stop hooks one
+after another give the next hook the same payload; see `subagent_core.family`). What wakes the
+parent brings every update there is, after updates that come close together have settled.
+
 Every pushed event is claimed once from the job store, so two channels never both deliver it. A
 hook must never break the host: any failure gives the host's neutral answer.
 
@@ -29,6 +34,7 @@ import select
 import sys
 import time
 
+from . import family as families
 from .api import Api, ApiError
 from .store import CALLER_REPORTED, CLAIM_TTL, StoreError, unbound
 
@@ -54,7 +60,7 @@ class HostPush:
         self.cli = cli                    # e.g. codex-subagent
         self.start_tool = start_tool      # the MCP tool that starts a job, e.g. codex_start
         self.prefix = environment_prefix  # e.g. CODEX_SUBAGENT
-        self.header = f"Updates from {api.TITLE} subagents you started (delivered once, by {cli}):\n"
+        self.header = api.header()
         self.job_in_text = re.compile(r"\b" + re.escape(api.Job.PREFIX) + r"[0-9a-f]{8}\b")
 
     # -- what there is to deliver ----------------------------------------------------------
@@ -69,35 +75,50 @@ class HostPush:
             text += "\nStill working: " + ", ".join(value["active"]) + "."
         return text, list(value["active"])
 
-    def _cursor(self, parent: str) -> int:
-        return sum(job.delivered() for job in self.Job.jobs_of(parent))
+    def family(self, parent: str) -> "families.Family":
+        return families.Family({parent}, families.apis(self.api))
 
-    def _working(self, parent: str) -> bool:
-        return any(job.effective_status() in ("starting", "running") for job in self.Job.jobs_of(parent))
+    def _listen(self, parent: str, seconds: float, *, yield_to_others: bool = False, stay=None,
+                defer: bool = False) -> str:
+        """Stay until a subagent of this parent, of any kind, has something for it, and return it all.
 
-    def _unattended(self, parent: str) -> bool:
-        """A subagent of this parent is working and no call is waiting to bring back its report."""
-        return any(job.effective_status() in ("starting", "running") and not job.listener_attached()
-                   for job in self.Job.jobs_of(parent))
-
-    def _listen(self, parent: str, seconds: float, *, yield_to_others: bool = False, needed=lambda: True) -> str:
-        """Stay until a subagent of this parent pushes, and return the push.
-
-        Returns "" when no job is working any more, when the host is gone, when time is up, or
-        (`yield_to_others`) when another channel delivered a push meanwhile and the parent has it.
+        Returns "" when no job is working any more (or `stay` says so), when the host is gone, when
+        time is up, or (`yield_to_others`) when another channel delivered a push meanwhile.
         """
-        deadline = time.monotonic() + seconds
+        family = self.family(parent)
         host = os.getppid()
-        seen = self._cursor(parent)
-        while True:
-            if not _host_present(host):
-                return ""
-            text, active = self._message(parent)
-            if text or not active or time.monotonic() >= deadline:
-                return text
-            if (yield_to_others and self._cursor(parent) != seen) or not needed():
-                return ""
-            time.sleep(0.4)
+        batches = family.listen(
+            seconds, quiet=families.settle_seconds(self.prefix), present=lambda: _host_present(host),
+            stay=stay or (lambda members, working: bool(working)), yield_to_others=yield_to_others,
+            defer=lambda working: defer,
+        )
+        text = families.render(batches)
+        working = family.working()
+        if text and working:
+            text += "\nStill working: " + ", ".join(working) + "."
+        return text
+
+    def _stop(self, parent: str, payload: dict, *, sequential: bool, **listening) -> str:
+        """Answer one Stop for every subagent of the parent: deliver, or stay until there is something.
+
+        One hook answers a Stop: hooks of other kinds that run alongside find the lock taken. On a
+        host that runs a Stop's hooks one after another (`sequential`; its payload must then differ
+        from one Stop to the next), those that come after find the Stop answered.
+        """
+        family = self.family(parent)
+        if not family.members():
+            return ""
+        event = families.stop_event(payload) if sequential else None
+        if event and family.stop_answered(event):
+            return ""
+        with family.stop_lock() as mine:
+            if not mine:
+                return ""  # Another hook (an earlier turn's listener, or another kind's) has it.
+            try:
+                return self._listen(parent, self._listen_seconds(), **listening)
+            finally:
+                if event:
+                    family.mark_stop(event)
 
     def _listen_seconds(self) -> float:
         return float(os.environ.get(f"{self.prefix}_LISTEN", "86000"))
@@ -196,12 +217,7 @@ class HostPush:
         parent = payload.get("session_id")
         if not isinstance(parent, str) or not parent or payload.get("agent_id"):
             return ""
-        if not self.Job.has_jobs(parent):
-            return ""
-        with self.Job.listener_lock(parent) as mine:
-            if not mine:
-                return ""  # The listener of an earlier turn is still there and will wake the agent.
-            return self._listen(parent, self._listen_seconds())
+        return self._stop(parent, payload, sequential=False)  # Claude Code runs a Stop's hooks in parallel.
 
     # -- Codex ---------------------------------------------------------------------------------
 
@@ -222,14 +238,9 @@ class HostPush:
                 return None
             return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
         if event == "Stop":
-            if not self.Job.has_jobs(parent):
-                return None
-            text, _ = self._message(parent)
-            if not text and self._working(parent):
-                # Codex cannot wake an idle agent later: hold the turn open while a subagent works.
-                with self.Job.listener_lock(parent) as mine:
-                    if mine:
-                        text = self._listen(parent, self._listen_seconds(), yield_to_others=True)
+            # Codex cannot wake an idle agent later: hold the turn open while a subagent works.
+            # Whether Codex runs a Stop's hooks in parallel is not documented; its payload names the turn.
+            text = self._stop(parent, payload, sequential="turn_id" in payload, yield_to_others=True)
             if text:
                 return {"decision": "block", "reason": text}
         return None
@@ -268,12 +279,11 @@ class HostPush:
             if payload.get("terminationReason") in ("USER_CANCELED", "ERROR", "MAX_TOKEN_BUDGET_EXCEEDED"):
                 return {"decision": "stop"}
             # Normally the background call that started or messaged the subagent brings back its
-            # report and agy wakes the agent itself. Only when nothing is waiting for a working
-            # subagent does this hook keep the turn open: a hook cannot wake an idle agy agent later.
-            text, _ = self._message(parent)
-            if not text and self._unattended(parent):
-                text = self._listen(parent, self._listen_seconds(), yield_to_others=True,
-                                    needed=lambda: self._unattended(parent))
+            # report and agy wakes the agent itself (not while a Stop hook runs, so this one yields
+            # as soon as a call has delivered). Only when nothing is waiting for a working subagent
+            # does it keep the turn open: a hook cannot wake an idle agy agent later.
+            text = self._stop(parent, payload, sequential=True, yield_to_others=True, defer=True,
+                              stay=lambda members, working: self.family(parent).unattended(members))
             if text:
                 return {"decision": "continue", "reason": text}
             return {"decision": "stop"}

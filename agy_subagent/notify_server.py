@@ -1,53 +1,27 @@
 """The subagent's end of a push: an MCP server agy runs for the job's session (stdio).
 
-Its one tool, `notify_parent`, writes a pushed `notify` event straight into the job's journal and
-answers at once, so the subagent keeps working while the parent is told.
+Its one tool, `notify_parent` (see `subagent_core.notify`), writes a `notify` event straight into the
+job's journal and answers at once, so the subagent keeps working.
 """
 from __future__ import annotations
 
 import json
 import sys
 
+from subagent_core import notify
+
 from . import __version__
 from .store import Job, StoreError
 
-NOTIFY_LIMIT = 4000
-KINDS = ("progress", "finding", "question")
-
-TOOL = {
-    "name": "notify_parent",
-    "description": (
-        "Send a message to the parent agent that delegated this task, without ending your turn. Use it for "
-        "a milestone the parent is waiting on, a finding it should act on now, or a question that blocks you. "
-        "Do not use it for the final answer: that is delivered automatically when your turn ends."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "message": {"type": "string", "description": "What the parent needs to know, self-contained."},
-            "kind": {"type": "string", "enum": list(KINDS), "description": "`question` when you need an answer to continue."},
-        },
-        "required": ["message"],
-        "additionalProperties": False,
-    },
-}
+TOOL = {"name": "notify_parent", "description": notify.DESCRIPTION, "inputSchema": notify.SCHEMA}
 
 
 def call(job: Job, arguments: dict) -> tuple[str, bool]:
-    text = str(arguments.get("message") or "").strip()
-    if not text:
-        return "message is empty; nothing was sent", True
-    kind = arguments.get("kind") if arguments.get("kind") in KINDS else "progress"
-    clipped = len(text) > NOTIFY_LIMIT
     try:
         turn = job.read().get("turns") or 0
-        job.append_event("notify", push=True, turn=turn, kind=kind, message=text[:NOTIFY_LIMIT], truncated=clipped)
-    except (OSError, StoreError) as exc:
-        return f"could not deliver: {exc}", True
-    reply = "Delivered to the parent agent."
-    if kind == "question":
-        reply += " Its answer arrives as a new user message; continue with what does not depend on it."
-    return reply, False
+    except StoreError as exc:
+        return f"could not record it: {exc}", True
+    return notify.record(job, arguments, turn)
 
 
 def serve(job_id: str) -> int:

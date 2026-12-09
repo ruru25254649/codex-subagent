@@ -21,6 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
+from subagent_core import notify
 from subagent_core.worker import Stop, child_environment, clip
 
 from . import __version__, memory
@@ -30,29 +31,8 @@ from .store import Job, StoreError
 FINAL_PUSH_LIMIT = 12000
 NOTIFY_LIMIT = 4000
 
-NOTIFY_TOOL = {
-    "type": "function",
-    "name": "notify_parent",
-    "description": (
-        "Send a message to the parent agent that delegated this task, without ending your turn. "
-        "Use it for a milestone the parent is waiting on, a finding it should act on now, or a "
-        "question that blocks you. Do not use it for the final answer: that is delivered "
-        "automatically when your turn ends."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "message": {"type": "string", "description": "What the parent needs to know, self-contained."},
-            "kind": {
-                "type": "string",
-                "enum": ["progress", "finding", "question"],
-                "description": "`question` when you need an answer to continue.",
-            },
-        },
-        "required": ["message"],
-        "additionalProperties": False,
-    },
-}
+NOTIFY_TOOL = {"type": "function", "name": "notify_parent", "description": notify.DESCRIPTION,
+               "inputSchema": notify.SCHEMA}
 
 SUBAGENT_NOTE = """# You are a subagent
 
@@ -61,10 +41,7 @@ watching this thread; every user message comes from the parent.
 
 - The final answer of each turn is delivered to the parent automatically. Make it complete and
   self-contained: the parent sees nothing else from the turn, not your commands or their output.
-- `notify_parent` sends the parent a message before the turn ends. Use it for a milestone it is
-  waiting on, a finding it should act on now, or a question that blocks you. It does not end your
-  turn. A reply, if one comes, arrives as a new user message while you keep working.
-"""
+""" + notify.NOTE_BULLET + "\n"
 
 
 
@@ -287,13 +264,14 @@ class Worker:
         for key in list(self.pending):
             self.pending.pop(key)
         self.idle_since = time.monotonic()
-        # A queued message starts on the next tick; the job is not idle in between.
-        self.job.update(status="running" if self.queue else "idle", turn=None, last=last, usage=self.usage)
+        # The push first: a listener that sees the job stop working must find its report already there.
         self.job.append_event(
             "turn_completed", push=True, turn=self.turn_number, status=status, final=shown,
             truncated=clipped, final_path=str(path), error=last["error"], usage=self.usage,
             duration_s=last["duration_s"],
         )
+        # A queued message starts on the next tick; the job is not idle in between.
+        self.job.update(status="running" if self.queue else "idle", turn=None, last=last, usage=self.usage)
         self.check_memory()
 
     def check_memory(self) -> None:
@@ -396,19 +374,8 @@ class Worker:
                 })
                 return
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            text, clipped = clip(str(arguments.get("message") or "").strip(), NOTIFY_LIMIT)
-            kind = arguments.get("kind") if arguments.get("kind") in ("progress", "finding", "question") else "progress"
-            if not text:
-                self.server.respond(request_id, {
-                    "contentItems": [{"type": "inputText", "text": "message is empty; nothing was sent"}],
-                    "success": False,
-                })
-                return
-            self.job.append_event("notify", push=True, turn=self.turn_number, kind=kind, message=text, truncated=clipped)
-            reply = "Delivered to the parent agent."
-            if kind == "question":
-                reply += " Its answer arrives as a new user message; continue with what does not depend on it."
-            self.server.respond(request_id, {"contentItems": [{"type": "inputText", "text": reply}], "success": True})
+            reply, failed = notify.record(self.job, arguments, self.turn_number)
+            self.server.respond(request_id, {"contentItems": [{"type": "inputText", "text": reply}], "success": not failed})
         elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
             what = params.get("command") or params.get("reason") or method.split("/")[1]
             self.approval(request_id, method, f"{method.split('/')[1]}: {what}", {"decision": "decline"})
@@ -561,12 +528,12 @@ class Worker:
             if self.server is not None:
                 self.server.close()
             was_running = self.turn is not None
-            self.job.update(status=status, turn=None, error=error, usage=self.usage, pid=None)
-            if status == "failed":
+            if status == "failed":  # The push first, as in finish_turn.
                 self.job.append_event("failed", push=True, error=error, during_turn=was_running)
-            elif status == "stopped":
+            self.job.update(status=status, turn=None, error=error, usage=self.usage, pid=None)
+            if status == "stopped":
                 self.job.append_event("stopped")
-            else:
+            elif status != "failed":
                 self.job.append_event("detached")
 
 
