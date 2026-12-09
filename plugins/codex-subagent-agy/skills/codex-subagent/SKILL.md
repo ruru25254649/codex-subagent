@@ -20,6 +20,8 @@ memory that fits the subagent's task, not necessarily yours.
   omit it for the default `~/.codex`. `codex_homes` lists what exists.
 - `model`, `effort`: omit them to use that home's configured model. `codex_models` lists valid values.
 - `compact_limit`: auto-compact threshold in tokens, such as `400k`.
+- `service_tier`: subagents run at the standard tier even if the home's config sets `fast`; give
+  a tier only when the user asks for one (`home` keeps the home's setting).
 - `sandbox`, `approval_policy`: omit them to keep the home's settings.
 
 Always pass `name`, a short name such as `reviewer`; it is how you refer to the subagent

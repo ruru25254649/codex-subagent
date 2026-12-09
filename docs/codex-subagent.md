@@ -11,7 +11,8 @@ Per subagent you choose:
 - its **memory**: a [memory-framework](https://github.com/platelett/memory-framework) v4
   profile, delivered as `mcodex` delivers it. The parent always chooses: `inherit` (its own
   profile), `none`, or a profile of the workspace's store;
-- the **auto-compact threshold** of its context.
+- the **auto-compact threshold** of its context;
+- its **service tier**: standard unless asked otherwise, whatever the home's `service_tier` says.
 
 Underneath, every subagent is a thread in its own `codex app-server` process. Python 3.11+,
 standard library only.
@@ -52,6 +53,7 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 | `--memory inherit\|none\|PROFILE` | the subagent's memory: the caller's own profile (when it was started by `mclaude`, `mcodex` or `magy`), none, or a profile of the store (`memory-profiles`) | required |
 | `--memory-workspace DIR`, `--memory-mode mainline\|readonly` | which store, and whether the subagent may write to it | the caller's, else found from `--cwd`; the caller's, else `mainline` |
 | `--compact-limit N` | auto-compact threshold in tokens (`400k`) | the home's setting |
+| `--service-tier T` | `standard`, `home` (the home's own `service_tier`), or a tier the model offers (`fast`, `ultrafast`; `models` lists them). `--config service_tier=...` counts as explicit too | `standard`, overriding the home's setting (sent to Codex as `default`) |
 | `--sandbox`, `--approval-policy` | passed to Codex | the home's settings; nothing is forced |
 | `--approvals decline\|ask` | what to do when Codex asks for approval | `decline`; `ask` pushes the request to the parent |
 | `--cwd`, `--name`, `--instructions`, `--config KEY=JSON` | working directory, label, extra developer instructions, other Codex config | |
@@ -60,7 +62,7 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 ```console
 $ codex-subagent start --name perf --home ABC --model gpt-6.2-astra --effort high \
     --memory build --compact-limit 400k "Find why the nightly build is slow."
-cx-1a2b3c4d "perf": running - home codex-ABC, model gpt-6.2-astra (high), memory build, auto-compact at 400000 tokens, turns 0
+cx-1a2b3c4d "perf": running - home codex-ABC, model gpt-6.2-astra (high), service tier standard, memory build, auto-compact at 400000 tokens, turns 0
 ```
 
 Later, in the parent's context, without the parent having asked:

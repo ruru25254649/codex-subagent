@@ -119,7 +119,18 @@ def thread_result(params, thread_id):
     return {"thread": {"id": thread_id, "path": rollout(thread_id)}, "model": params.get("model") or "fake-default",
             "reasoningEffort": config.get("model_reasoning_effort") or "medium",
             "sandbox": {"type": params.get("sandbox") or "workspaceWrite"},
-            "approvalPolicy": params.get("approvalPolicy") or "never"}
+            "approvalPolicy": params.get("approvalPolicy") or "never",
+            "serviceTier": tier_of(params)}
+
+
+TIERS = {"default": "default", "fast": "priority", "priority": "priority", "flex": "flex"}
+
+
+def tier_of(params):
+    """The thread's tier, as Codex resolves it: the parameter, else the config, else the home's."""
+    asked = params.get("serviceTier") or (params.get("config") or {}).get("service_tier") \
+        or os.environ.get("FAKE_CODEX_HOME_TIER")
+    return TIERS.get(asked) if asked else None
 
 
 def main():
@@ -150,7 +161,8 @@ def main():
         elif method == "model/list":
             send({"id": request_id, "result": {"data": [
                 {"id": "fake-default", "model": "fake-default", "displayName": "Fake", "isDefault": True, "hidden": False,
-                 "defaultReasoningEffort": "medium",
+                 "defaultReasoningEffort": "medium", "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""}],
+                 "additionalSpeedTiers": ["fast"],
                  "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]},
                 {"id": "fake-big", "model": "fake-big", "displayName": "Fake Big", "isDefault": False, "hidden": False,
                  "defaultReasoningEffort": "high", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
@@ -165,6 +177,11 @@ def main():
             open(os.path.join(THREADS, state["thread"]), "w").close()
             open(rollout(state["thread"]), "a").close()
             send({"id": request_id, "result": thread_result(params, state["thread"])})
+            asked = params.get("serviceTier")
+            if asked and asked not in TIERS:
+                send({"method": "warning", "params": {"threadId": state["thread"], "message": (
+                    f"Configured service tier `{asked}` is not advertised as supported for model "
+                    f"`{params.get('model') or 'fake-default'}` and will be omitted from requests.")}})
         elif method == "thread/resume":
             if not os.path.exists(os.path.join(THREADS, str(params.get("threadId")))):
                 send({"id": request_id, "error": {"code": -32000, "message": "thread not found"}})

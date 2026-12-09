@@ -174,7 +174,8 @@ class Worker:
         }
         if overrides:
             params["config"] = overrides
-        for key, name in (("model", "model"), ("sandbox", "sandbox"), ("approval_policy", "approvalPolicy")):
+        for key, name in (("model", "model"), ("sandbox", "sandbox"), ("approval_policy", "approvalPolicy"),
+                          ("service_tier", "serviceTier")):
             if spec.get(key):
                 params[name] = spec[key]
 
@@ -195,6 +196,7 @@ class Worker:
             "effort": result.get("reasoningEffort"),
             "sandbox": result.get("sandbox"),
             "approval_policy": result.get("approvalPolicy"),
+            "service_tier": result.get("serviceTier"),
             "compact_limit": overrides.get("model_auto_compact_token_limit"),
         }
         # The first message is already queued; do not report a moment of idleness before it starts.
@@ -342,6 +344,9 @@ class Worker:
             }
         elif method == "thread/compacted":
             self.compacted()
+        elif method == "warning" and params.get("message"):
+            # e.g. a service tier the model does not offer, which Codex then leaves out.
+            self.job.append_event("warning", message=str(params["message"]))
         elif method == "error":
             error = params.get("error") if isinstance(params.get("error"), dict) else {}
             self.job.append_event("error", message=error.get("message"), will_retry=bool(params.get("willRetry")))

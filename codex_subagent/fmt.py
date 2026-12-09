@@ -7,10 +7,15 @@ __all__ = ["homes_text", "job_text", "models_text", "profiles_text", "wait_text"
 
 
 def models_text(value: dict) -> str:
-    return "\n".join(
-        f"{m['model']}{' (default)' if m['default'] else ''}: efforts {', '.join(str(e) for e in m['efforts'])}"
-        for m in value["models"] if not m["hidden"]
-    )
+    lines = []
+    for m in value["models"]:
+        if m["hidden"]:
+            continue
+        tiers = ["standard", *(m.get("speed_tiers") or m.get("service_tiers") or [])]
+        lines.append(f"{m['model']}{' (default)' if m['default'] else ''}: efforts {', '.join(str(e) for e in m['efforts'])}"
+                     f"; service tiers {', '.join(tiers)}")
+    lines.append("Subagents run at the standard tier unless a service tier is given (`home` keeps the home's own).")
+    return "\n".join(lines)
 
 
 def homes_text(value: dict) -> str:

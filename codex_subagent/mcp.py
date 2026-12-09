@@ -26,6 +26,9 @@ class CodexMcp(McpServer):
             "home": {"type": "string", "description": "Codex home (account and config). `ABC` or `codex-ABC` means ~/.codex-ABC. Default: ~/.codex. See codex_homes."},
             "model": {"type": "string", "description": "Model ID from codex_models. Default: the home's configured model."},
             "effort": {"type": "string", "description": "Reasoning effort the model supports, e.g. low, medium, high."},
+            "service_tier": {"type": "string", "description": (
+                "Service tier. Default `standard`, whatever the home sets; `home` keeps the home's own setting; "
+                "or a tier the model offers, e.g. `fast` (see codex_models). Only when the user asks for one.")},
             "compact_limit": {"type": ["integer", "string"], "description": "Auto-compact threshold in tokens, e.g. 400000 or \"400k\". Default: the home's setting."},
             "sandbox": {"type": "string", "enum": list(api.SANDBOXES), "description": "Default: the home's setting."},
             "approval_policy": {"type": "string", "enum": list(api.APPROVAL_POLICIES), "description": "Default: the home's setting."},
@@ -48,8 +51,8 @@ class CodexMcp(McpServer):
             effort=a.get("effort"), memory_workspace=a.get("memory_workspace"), memory_mode=a.get("memory_mode"),
             compact_limit=a.get("compact_limit"), sandbox=a.get("sandbox"), approval_policy=a.get("approval_policy"),
             approvals=a.get("approvals") or "decline", developer_instructions=a.get("instructions"),
-            config=a.get("config"), name=a.get("name"), turn_timeout=float(a.get("turn_timeout") or 0),
-            parent=self.parent, host="mcp",
+            config=a.get("config"), service_tier=a.get("service_tier"), name=a.get("name"),
+            turn_timeout=float(a.get("turn_timeout") or 0), parent=self.parent, host="mcp",
         )
 
     def call_own(self, name: str, a: dict) -> str | None:

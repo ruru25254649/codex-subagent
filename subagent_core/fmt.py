@@ -8,6 +8,9 @@ def job_text(view: dict) -> str:
     details = [f"home {view['home']}"] if view.get("home") else []
     if effective.get("model"):
         details.append(f"model {effective['model']}" + (f" ({effective['effort']})" if effective.get("effort") else ""))
+    if effective.get("service_tier"):
+        tier = effective["service_tier"]
+        details.append(f"service tier {'standard' if tier == 'default' else tier}")
     if effective.get("mode"):
         details.append(f"mode {effective['mode']}")
     details.append(f"memory {view.get('memory') or 'none'}")

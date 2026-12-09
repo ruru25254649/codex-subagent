@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from codex_subagent import api, store
+from codex_subagent import api, fmt, store
 from codex_subagent.worker import NOTIFY_TOOL
 
 
@@ -73,6 +73,44 @@ def test_model_effort_compact_limit_and_policies_reach_the_thread(codex):
     }
     assert "EXTRA RULES" in params["developerInstructions"]
     assert api.status(view["job"])["effective"]["compact_limit"] == 400000
+
+
+def test_subagents_run_at_the_standard_tier_whatever_the_home_sets(codex, monkeypatch):
+    monkeypatch.setenv("FAKE_CODEX_HOME_TIER", "fast")
+    view = api.start("x", memory_choice="none", parent="p")
+    finish(view["job"])
+    assert codex.requests("thread/start")[-1]["params"]["serviceTier"] == "default"
+    status = api.status(view["job"])
+    assert status["effective"]["service_tier"] == "default"
+    assert "service tier standard" in fmt.job_text(status)
+
+
+@pytest.mark.parametrize("choice,sent,effective", [
+    ("fast", "fast", "priority"), ("standard", "default", "default"), ("home", None, "priority"),
+])
+def test_an_explicit_service_tier_is_kept(codex, monkeypatch, choice, sent, effective):
+    monkeypatch.setenv("FAKE_CODEX_HOME_TIER", "fast")
+    view = api.start("x", memory_choice="none", parent="p", service_tier=choice)
+    finish(view["job"])
+    assert codex.requests("thread/start")[-1]["params"].get("serviceTier") == sent
+    assert api.status(view["job"])["effective"]["service_tier"] == effective
+
+
+def test_a_service_tier_in_config_counts_as_explicit(codex):
+    view = api.start("x", memory_choice="none", parent="p", config={"service_tier": "flex"})
+    finish(view["job"])
+    params = codex.requests("thread/start")[-1]["params"]
+    assert "serviceTier" not in params and params["config"]["service_tier"] == "flex"
+    assert api.status(view["job"])["effective"]["service_tier"] == "flex"
+    with pytest.raises(api.ApiError, match="once"):
+        api.start("x", memory_choice="none", parent="p", config={"service_tier": "flex"}, service_tier="fast")
+
+
+def test_a_tier_codex_leaves_out_is_reported(codex):
+    view = api.start("x", memory_choice="none", parent="p", service_tier="turbo")
+    finish(view["job"])
+    warnings = [e["message"] for e in api.events(view["job"])["events"] if e["type"] == "warning"]
+    assert any("`turbo` is not advertised" in message for message in warnings)
 
 
 def test_the_homes_own_developer_instructions_are_kept(codex, monkeypatch):
@@ -190,6 +228,7 @@ def test_idle_job_detaches_and_a_message_resumes_its_thread(codex):
     pushes = finish(view["job"])
     assert [push["type"] for push in pushes] == ["notify", "turn_completed"] and pushes[-1]["turn"] == 2
     (resume,) = codex.requests("thread/resume")
+    assert resume["params"]["serviceTier"] == "default"
     assert resume["params"]["threadId"] == detached["thread"] and "dynamicTools" not in resume["params"]
     assert "# You are a subagent" in resume["params"]["developerInstructions"]
 

@@ -11,7 +11,8 @@ and let it push messages to you while it works.
 Per subagent the parent chooses its model and effort, and always its memory: `inherit` (the
 parent's own [memory-framework](https://github.com/platelett/memory-framework) v4 profile),
 `none`, or a profile of the workspace's store. Codex subagents also take a Codex home (account and
-configuration) and an auto-compact threshold; agy subagents an execution mode.
+configuration), an auto-compact threshold and a service tier (standard unless asked otherwise);
+agy subagents an execution mode.
 
 A subagent's questions, progress notes and final answers reach the parent by themselves: the
 host's hooks deliver them into the parent's context, and wake a parent that has gone idle. The
@@ -64,7 +65,7 @@ its hooks again (Codex trusts hooks by content); `agy plugin install` again.
 ```console
 $ codex-subagent start --name reviewer --memory code-review --effort high \
     "Review the diff of the current branch for correctness bugs."
-cx-1a2b3c4d "reviewer": running - home default, model gpt-6.2-sol (high), memory code-review, turns 0
+cx-1a2b3c4d "reviewer": running - home default, model gpt-6.2-sol (high), service tier standard, memory code-review, turns 0
 ```
 
 Later, in the parent's context, without the parent having asked:

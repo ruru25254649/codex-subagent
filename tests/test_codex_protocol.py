@@ -17,10 +17,14 @@ CLIENT_REQUESTS = {"initialize", "thread/start", "thread/resume", "thread/compac
 SERVER_REQUESTS = {"item/tool/call", "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                    "item/tool/requestUserInput", "item/permissions/requestApproval", "mcpServer/elicitation/request"}
 NOTIFICATIONS = {"turn/started", "turn/completed", "item/completed", "thread/tokenUsage/updated",
-                 "thread/compacted", "error"}
+                 "thread/compacted", "error", "warning"}
 FIELDS = {
-    "ThreadStartParams": {"cwd", "developerInstructions", "model", "sandbox", "approvalPolicy", "config", "dynamicTools"},
-    "ThreadResumeParams": {"threadId", "cwd", "developerInstructions", "model", "sandbox", "approvalPolicy", "config"},
+    "ThreadStartParams": {"cwd", "developerInstructions", "model", "sandbox", "approvalPolicy", "config", "dynamicTools",
+                          "serviceTier"},
+    "ThreadResumeParams": {"threadId", "cwd", "developerInstructions", "model", "sandbox", "approvalPolicy", "config",
+                           "serviceTier"},
+    "ThreadStartResponse": {"serviceTier"},
+    "WarningNotification": {"message"},
     "TurnStartParams": {"threadId", "input", "model", "effort"},
     "TurnSteerParams": {"threadId", "expectedTurnId", "input"},
     "TurnInterruptParams": {"threadId", "turnId"},
@@ -29,6 +33,7 @@ FIELDS = {
     "InitializeParams": {"clientInfo", "capabilities"},
     "InitializeResponse": {"codexHome"},
     "ModelListParams": {"includeHidden", "cursor"},
+    "ModelListResponse": {"data"},
     "ConfigReadParams": {"cwd"},
     "ThreadTokenUsageUpdatedNotification": {"tokenUsage"},
     "TurnCompletedNotification": {"turn"},
@@ -43,6 +48,7 @@ DEFINED = {
     ("ThreadStartResponse", "Thread"): {"id", "path"},
     ("HooksListResponse", "HooksListEntry"): {"hooks"},
     ("HooksListResponse", "HookMetadata"): {"eventName", "enabled", "trustStatus"},
+    ("ModelListResponse", "Model"): {"serviceTiers", "additionalSpeedTiers"},
 }
 
 

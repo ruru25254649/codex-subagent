@@ -39,6 +39,9 @@ class CodexCli(Cli):
         start.add_argument("--home", help="Codex home: ABC or codex-ABC means ~/.codex-ABC; default ~/.codex")
         start.add_argument("--model")
         start.add_argument("--effort", help="reasoning effort the model supports, e.g. low, medium, high")
+        start.add_argument("--service-tier", metavar="TIER",
+                           help="standard (default, whatever the home sets), home (the home's own setting), "
+                                "or a tier the model offers, e.g. fast (see models)")
         start.add_argument("--compact-limit", help="auto-compact threshold in tokens, e.g. 400k")
         start.add_argument("--sandbox", choices=api.SANDBOXES, help="default: the Codex home's own setting")
         start.add_argument("--approval-policy", choices=api.APPROVAL_POLICIES, help="default: the home's own setting")
@@ -52,6 +55,7 @@ class CodexCli(Cli):
             "compact_limit": arguments.compact_limit, "sandbox": arguments.sandbox,
             "approval_policy": arguments.approval_policy, "developer_instructions": arguments.instructions,
             "config": _config(arguments.config), "validate_model": not arguments.no_model_check,
+            "service_tier": arguments.service_tier,
         }
 
     def add_commands(self, command) -> None:

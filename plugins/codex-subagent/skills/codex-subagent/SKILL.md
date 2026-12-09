@@ -27,6 +27,8 @@ Add whichever of these the user asked for:
 - `--model M --effort E`: omit them to use that home's configured model.
   `codex-subagent models --home ABC` lists valid values.
 - `--compact-limit 400k`: auto-compact threshold in tokens.
+- `--service-tier fast`: subagents run at the standard tier even if the home's config sets
+  `fast`; give a tier only when the user asks for one (`home` keeps the home's setting).
 - `--sandbox`, `--approval-policy`: omit them to keep the home's settings.
 - `--cwd DIR`.
 
