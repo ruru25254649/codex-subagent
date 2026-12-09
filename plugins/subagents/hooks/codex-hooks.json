@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "s=\"${XDG_STATE_HOME:-$HOME/.local/state}\"; if [ -d \"${CODEX_SUBAGENT_STATE:-$s/codex-subagent}/jobs\" ] || [ -d \"${AGY_SUBAGENT_STATE:-$s/agy-subagent}/jobs\" ]; then for b in \"${CODEX_SUBAGENT_BIN:-codex-subagent}\" \"${AGY_SUBAGENT_BIN:-agy-subagent}\"; do if command -v \"$b\" >/dev/null 2>&1; then exec \"$b\" hook codex PostToolUse; fi; done; fi; cat >/dev/null 2>&1; exit 0",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "s=\"${XDG_STATE_HOME:-$HOME/.local/state}\"; if [ -d \"${CODEX_SUBAGENT_STATE:-$s/codex-subagent}/jobs\" ] || [ -d \"${AGY_SUBAGENT_STATE:-$s/agy-subagent}/jobs\" ]; then for b in \"${CODEX_SUBAGENT_BIN:-codex-subagent}\" \"${AGY_SUBAGENT_BIN:-agy-subagent}\"; do if command -v \"$b\" >/dev/null 2>&1; then exec \"$b\" hook codex UserPromptSubmit; fi; done; fi; cat >/dev/null 2>&1; exit 0",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "s=\"${XDG_STATE_HOME:-$HOME/.local/state}\"; if [ -d \"${CODEX_SUBAGENT_STATE:-$s/codex-subagent}/jobs\" ] || [ -d \"${AGY_SUBAGENT_STATE:-$s/agy-subagent}/jobs\" ]; then for b in \"${CODEX_SUBAGENT_BIN:-codex-subagent}\" \"${AGY_SUBAGENT_BIN:-agy-subagent}\"; do if command -v \"$b\" >/dev/null 2>&1; then exec \"$b\" hook codex Stop; fi; done; fi; cat >/dev/null 2>&1; exit 0",
+            "timeout": 86400,
+            "statusMessage": "Waiting for subagents to report"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -16,9 +16,12 @@ agy subagents an execution mode.
 
 A subagent's questions, important findings and final answers reach the parent by themselves:
 the host's hooks deliver them into the parent's context, and wake a parent that has gone idle.
-Routine progress is only recorded, for `status` to show; it never interrupts the parent. Updates
-that come close together, from any of the parent's subagents of either kind, wake it once. The
-parent never has to poll; `send` answers or redirects a subagent while it works.
+Routine progress is only recorded, for `status` to show, and comes along with the next update
+that wakes the parent; it never interrupts the parent itself. Updates that come close together,
+from any of the parent's subagents of either kind, wake it once. Starting or messaging a
+subagent returns at once, and a reply that does nothing else ends the parent's turn instead of
+calling its model again for the receipts. The parent never has to wait or poll; `send` answers
+or redirects a subagent while it works.
 
 Python 3.11+, standard library only.
 
@@ -32,25 +35,30 @@ ln -s ~/src/subagents/bin/codex-subagent ~/.local/bin/codex-subagent
 ln -s ~/src/subagents/bin/agy-subagent ~/.local/bin/agy-subagent
 ```
 
-Then the plugins for your hosts. A plugin holds no code: a skill that teaches the agent the
-interface, the hooks that deliver pushes, and where needed the MCP server entry. It calls the
-command on PATH.
+Then the plugin, `plugins/subagents`, in each host. It is one plugin for every host and both
+kinds, and it holds no code: the skills that teach the agent the interface, the MCP servers
+(`codex-subagent` and `agy-subagent`), and the hooks that deliver pushes. It calls the commands
+on PATH. Each host reads only its own files in it (Claude Code `.claude-plugin/`, `.mcp.json`,
+`hooks/hooks.json`; Codex `.codex-plugin/` and what it names; agy `plugin.json`, `hooks.json`,
+`mcp_config.json`); all share `skills/` and `hooks/hook.sh`.
 
 ```bash
-# Claude Code: both
+# Claude Code
 claude plugin marketplace add ~/src/subagents
-claude plugin install codex-subagent@subagents
-claude plugin install agy-subagent@subagents
+claude plugin install subagents@subagents
 
-# Codex: both; then trust each plugin's three hooks in Codex (/hooks)
+# Codex; then trust the plugin's three hooks in Codex (/hooks)
 codex plugin marketplace add ~/src/subagents
-codex plugin add codex-subagent@subagents
-codex plugin add agy-subagent@subagents
+codex plugin add subagents@subagents
 
-# agy: both
-agy plugin install ~/src/subagents/plugins/codex-subagent-agy
-agy plugin install ~/src/subagents/plugins/agy-subagent-agy
+# agy
+agy plugin install ~/src/subagents/plugins/subagents
 ```
+
+Coming from 0.6 or earlier, remove the old per-kind plugins first: `claude plugin uninstall
+codex-subagent@subagents` and `agy-subagent@subagents`; the same two in Codex; in agy, `agy plugin
+uninstall codex-subagent` and `agy-subagent`. Claude Code now uses the MCP tools as the other
+hosts do; the commands remain for scripts and people.
 
 For memory, memory-framework v4's `mem` must be on PATH, and its hooks installed for the
 subagent's client:
@@ -61,7 +69,7 @@ agy plugin install /path/to/memory-framework/plugins/agy-mem
 ```
 
 To update: `git pull` updates the commands. `claude plugin marketplace update subagents` and
-`claude plugin update <plugin>@subagents`; `codex plugin add <plugin>@subagents`, then trust
+`claude plugin update subagents@subagents`; `codex plugin add subagents@subagents`, then trust
 its hooks again (Codex trusts hooks by content); `agy plugin install` again.
 
 ## Using it
@@ -86,7 +94,8 @@ $ codex-subagent send reviewer "No, skip generated files."
 `agy-subagent` works the same way. Both have the same commands (`start`, `send`, `wait`,
 `inbox`, `status`, `list`, `result`, `events`, `cancel`, `stop`, `compact`, `answer`,
 `memory-profiles`, `models`) and the same tools under `codex-subagent mcp` and `agy-subagent
-mcp` (`codex_start`, `agy_start`, ...). A subagent can start subagents of either kind.
+mcp` (`codex_start`, `agy_start`, ...), except `wait`: an agent never waits, so only the command
+has it, for scripts. A subagent can start subagents of either kind.
 
 Codex and agy also start subagents of their own (`spawn_agent`, `invoke_subagent`). A Codex
 parent asking for a Codex subagent, or an agy parent for an agy one, is told to use its own by
@@ -103,7 +112,7 @@ with counts of compactions and tool calls. See [the job record](docs/codex-subag
 | `subagent_core/` | What every kind shares: the job store, the operations, memory, push delivery through Claude Code, Codex and agy hooks, the CLI and the MCP server |
 | `codex_subagent/` | Codex: the worker that drives `codex app-server`, its options, homes and memory hooks |
 | `agy_subagent/` | agy: the worker that drives `agy acp`, its options, models and memory plugin |
-| `plugins/` | `codex-subagent` and `agy-subagent` (Claude Code and Codex), `codex-subagent-agy` and `agy-subagent-agy` (agy) |
+| `plugins/subagents/` | The plugin, for Claude Code, Codex and agy |
 | `docs/` | Each command's reference, and the design notes |
 
 ## Development

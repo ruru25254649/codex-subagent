@@ -1,0 +1,50 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "codex-subagent",
+      "args": [
+        "mcp",
+        "--host",
+        "agy"
+      ],
+      "timeoutSeconds": 3700,
+      "tools": {
+        "codex_start": {
+          "eager": true
+        },
+        "codex_send": {
+          "eager": true
+        },
+        "codex_answer": {
+          "eager": true
+        },
+        "codex_status": {
+          "eager": true
+        }
+      }
+    },
+    "agy": {
+      "command": "agy-subagent",
+      "args": [
+        "mcp",
+        "--host",
+        "agy"
+      ],
+      "timeoutSeconds": 3700,
+      "tools": {
+        "agy_start": {
+          "eager": true
+        },
+        "agy_send": {
+          "eager": true
+        },
+        "agy_answer": {
+          "eager": true
+        },
+        "agy_status": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

@@ -16,6 +16,7 @@ from codex_subagent import api, fmt, hostpush, mcp, store
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CLI = REPOSITORY / "bin" / "codex-subagent"
+PLUGIN = REPOSITORY / "plugins" / "subagents"
 
 
 STOPS = itertools.count()
@@ -159,27 +160,20 @@ def test_agy_stop_hook_yields_when_another_channel_delivers(codex):
     assert heard == [""] and api.status(view["job"])["status"] == "running"
 
 
-def test_claude_plugin_registers_the_stop_hook_as_a_background_waker():
-    hooks = json.loads((REPOSITORY / "plugins/codex-subagent/hooks/hooks.json").read_text())["hooks"]
-    (stop,) = hooks["Stop"][0]["hooks"]
-    assert stop["asyncRewake"] is True and stop["timeout"] >= 86400
-    assert all("asyncRewake" not in entry["hooks"][0] for event, entry in
-               ((event, hooks[event][0]) for event in ("PostToolUse", "UserPromptSubmit")))
-
-
-@pytest.mark.parametrize("plugin,event,expected", [
-    ("plugins/codex-subagent-agy/hook.sh", "PreInvocation", "{}\n"),
-    ("plugins/codex-subagent-agy/hook.sh", "Stop", '{"decision":"stop"}\n'),
-    ("plugins/codex-subagent/hooks/hook.sh", "Stop", ""),
+@pytest.mark.parametrize("host,event,expected", [
+    ("agy", "PreInvocation", "{}\n"),
+    ("agy", "Stop", '{"decision":"stop"}\n'),
+    ("claude", "Stop", ""),
 ])
-def test_plugin_shims_are_silent_without_jobs_or_without_the_cli(codex, tmp_path, plugin, event, expected):
-    environment = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-state"), CODEX_SUBAGENT_BIN=str(CLI))
-    done = subprocess.run(["sh", str(REPOSITORY / plugin), event], input='{"conversationId":"x","session_id":"x"}',
-                          env=environment, capture_output=True, text=True)
+def test_plugin_shim_is_silent_without_jobs_or_without_the_cli(codex, tmp_path, host, event, expected):
+    shim = ["sh", str(PLUGIN / "hooks/hook.sh"), host, event]
+    environment = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-state"),
+                       AGY_SUBAGENT_STATE=str(tmp_path / "empty-agy"), CODEX_SUBAGENT_BIN=str(CLI))
+    done = subprocess.run(shim, input='{"conversationId":"x","session_id":"x"}', env=environment, capture_output=True, text=True)
     assert (done.returncode, done.stdout) == (0, expected)
-    api.start("x", memory_choice="none", parent="x")  # Jobs exist now, but the CLI cannot be found.
-    environment = dict(os.environ, CODEX_SUBAGENT_BIN="/no/such/codex-subagent")
-    done = subprocess.run(["sh", str(REPOSITORY / plugin), event], input="{}", env=environment, capture_output=True, text=True)
+    api.start("x", memory_choice="none", parent="x")  # Jobs exist now, but no command can be found.
+    environment = dict(os.environ, CODEX_SUBAGENT_BIN="/no/such/codex-subagent", AGY_SUBAGENT_BIN="/no/such/agy-subagent")
+    done = subprocess.run(shim, input="{}", env=environment, capture_output=True, text=True)
     assert (done.returncode, done.stdout) == (0, expected)
 
 
@@ -187,19 +181,9 @@ def test_plugin_shim_reaches_the_hook_through_the_cli(codex):
     view = api.start("ready", memory_choice="none", parent="session-9")
     codex.settle(view["job"])
     environment = dict(os.environ, CODEX_SUBAGENT_BIN=str(CLI))
-    done = subprocess.run(["sh", str(REPOSITORY / "plugins/codex-subagent/hooks/hook.sh"), "PostToolUse"],
+    done = subprocess.run(["sh", str(PLUGIN / "hooks/hook.sh"), "claude", "PostToolUse"],
                           input=json.dumps({"session_id": "session-9"}), env=environment, capture_output=True, text=True)
     assert "echo: ready" in json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
-
-
-def test_plugin_manifests_are_consistent():
-    agy = json.loads((REPOSITORY / "plugins/codex-subagent-agy/plugin.json").read_text())
-    claude = json.loads((REPOSITORY / "plugins/codex-subagent/.claude-plugin/plugin.json").read_text())
-    assert agy["name"] == claude["name"] == "codex-subagent" and agy["version"] == claude["version"]
-    hooks = json.loads((REPOSITORY / "plugins/codex-subagent-agy/hooks.json").read_text())["codex-subagent"]
-    assert set(hooks) == {"PreInvocation", "PostToolUse", "Stop"}  # No PreToolUse: it could deny tools on failure.
-    server = json.loads((REPOSITORY / "plugins/codex-subagent-agy/mcp_config.json").read_text())["mcpServers"]["codex"]
-    assert server["tools"]["codex_wait"]["background"] == "always"
 
 
 # -- MCP ----------------------------------------------------------------------------
@@ -238,7 +222,8 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
         listed = client.request("tools/list")["result"]["tools"]
         assert listed == json.loads(json.dumps(mcp.TOOLS))
         tools = {tool["name"]: tool for tool in listed}
-        assert {"codex_start", "codex_wait", "codex_send", "codex_status", "codex_result", "codex_cancel"} <= set(tools)
+        assert {"codex_start", "codex_send", "codex_status", "codex_result", "codex_cancel"} <= set(tools)
+        assert "codex_wait" not in tools
         assert tools["codex_start"]["inputSchema"]["required"] == ["prompt", "memory", "name"]
         assert {"home", "model", "memory", "memory_workspace", "compact_limit"} <= set(tools["codex_start"]["inputSchema"]["properties"])
 
@@ -246,13 +231,11 @@ def test_mcp_server_starts_waits_and_continues_a_job(codex):
         assert not failed and "home codex-ABC" in text and "auto-compact at 300000 tokens" in text
         job_id = text.split()[0]
         assert store.Job(job_id).read()["parent"].startswith("mcp-")
-        heard = ""
-        deadline = time.monotonic() + 15
-        while "finished turn 1" not in heard and time.monotonic() < deadline:
-            heard += client.tool("codex_wait", timeout_seconds=5)[0]
+        codex.settle(job_id)
+        heard = api.inbox(job_id=job_id)["text"]
         assert "reports a finding: step one" in heard and "echo: NOTIFY:step one" in heard
         assert "started a new turn" in client.tool("codex_send", job="mcp-job", prompt="again")[0]
-        assert "echo: again" in client.tool("codex_wait", job=job_id, timeout_seconds=10)[0]
+        codex.settle(job_id)
         assert client.tool("codex_result", job=job_id) == ("echo: again", False)
         assert job_id in client.tool("codex_status")[0]
         assert client.tool("codex_start", prompt="x", memory="none", home="missing")[1] is True
@@ -268,34 +251,6 @@ def strip_descriptions(value):
     if isinstance(value, list):
         return [strip_descriptions(item) for item in value]
     return value
-
-
-def test_mcp_listen_mode_makes_start_and_send_bring_back_the_report(codex):
-    """For a host that runs tool calls in the background: the call that starts or messages a subagent
-    completes when the subagent reports, which is what wakes the agent."""
-    client = McpClient("--listen")
-    try:
-        hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
-        assert hello["instructions"] == mcp.LISTEN_INSTRUCTIONS
-        listed = client.request("tools/list")["result"]["tools"]
-        # The same tools and schemas; only what the waiting calls say about themselves differs.
-        assert strip_descriptions(listed) == strip_descriptions(mcp.TOOLS)
-        changed = {new["name"] for new, old in zip(listed, mcp.TOOLS) if new["description"] != old["description"]}
-        assert changed == set(mcp.LISTEN_DESCRIPTIONS) == {"codex_start", "codex_send", "codex_wait"}
-        assert "immediately" not in " ".join(tool["description"] for tool in listed)
-        assert all(tool["inputSchema"]["properties"]["job"]["description"] == mcp.LISTEN_JOB
-                   for tool in listed if "job" in tool["inputSchema"]["properties"])
-        began = time.monotonic()
-        text, failed = client.tool("codex_start", prompt="SLOW NOTIFY:which branch?", memory="none", name="asker")
-        assert not failed and time.monotonic() - began > 0.3
-        assert 'cx-' in text and '"asker"' in text and "which branch?" in text and "It is still working." in text
-        job_id = text.split()[0]
-        assert not store.Job(job_id).listener_attached()  # The call has returned; nothing listens now.
-        text, _ = client.tool("codex_send", job="asker", prompt="main")
-        assert "steered the running turn" in text and "steered: main" in text and "still working" not in text
-        assert "idle" in text and api.status(job_id)["undelivered_pushes"] == 0
-    finally:
-        client.close()
 
 
 def test_agy_hook_binds_a_backgrounded_start_by_its_name(codex, monkeypatch, capsys):
@@ -318,27 +273,6 @@ def test_agy_hook_binds_a_backgrounded_start_by_its_name(codex, monkeypatch, cap
     unknown = {"conversationId": conversation, "result": backgrounded,
                "toolCall": {"name": "mcp_codex-subagent_codex_codex_start", "args": {"prompt": "x", "name": "nobody"}}}
     assert hook(monkeypatch, capsys, "agy", "PostToolUse", unknown) == {}
-
-
-def test_agy_stop_does_not_hold_the_turn_while_a_call_is_listening(codex, monkeypatch, capsys):
-    conversation = "88888888-2222-3333-4444-555555555555"
-    view = api.start("SLOW", memory_choice="none", parent=conversation)
-    codex.settle(view["job"], "running")
-    monkeypatch.setenv("CODEX_SUBAGENT_LISTEN", "30")
-    release = threading.Event()
-
-    def background_call():
-        with store.Job(view["job"]).listening():
-            release.wait(20)
-
-    listener = threading.Thread(target=background_call)
-    listener.start()
-    time.sleep(0.3)
-    began = time.monotonic()
-    stopped = hook(monkeypatch, capsys, "agy", "Stop", {"conversationId": conversation, "terminationReason": "NO_TOOL_CALL"})
-    assert stopped == {"decision": "stop"} and time.monotonic() - began < 3
-    release.set()
-    listener.join()
 
 
 # -- CLI ----------------------------------------------------------------------------
@@ -644,34 +578,10 @@ def test_live_counts_an_older_jobs_journal_once(codex):
 
 # -- the Codex plugin ---------------------------------------------------------------------------
 
-PLUGIN = REPOSITORY / "plugins/codex-subagent"
-
 
 def codex_hook_command(event: str) -> str:
     manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
     return json.loads((PLUGIN / manifest["hooks"]).read_text())["hooks"][event][0]["hooks"][0]["command"]
-
-
-def test_codex_plugin_manifest_is_consistent():
-    claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
-    manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
-    assert manifest["name"] == claude["name"] == "codex-subagent" and manifest["version"] == claude["version"]
-    for key in ("hooks", "mcpServers", "skills"):
-        assert (PLUGIN / manifest[key]).exists(), key
-    server = json.loads((PLUGIN / manifest["mcpServers"]).read_text())["mcpServers"]["codex-subagent"]
-    assert server["command"] == "codex-subagent" and server["args"] == ["mcp", "--host", "codex"]
-    assert server["default_tools_approval_mode"] == "approve" and server["tool_timeout_sec"] > 3600
-    # Codex passes an MCP server few variables: the memory ones, its own home and the job store's.
-    assert {"MEM_PROFILE", "MEM_WORKSPACE", "MEM_MODE", "CODEX_HOME", "CODEX_SUBAGENT_STATE",
-            "XDG_STATE_HOME"} <= set(server["env_vars"])
-    claude_hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
-    codex_hooks = json.loads((PLUGIN / manifest["hooks"]).read_text())["hooks"]
-    assert set(codex_hooks) == set(claude_hooks) == {"PostToolUse", "UserPromptSubmit", "Stop"}
-    assert all("asyncRewake" not in entry["hooks"][0] for entries in codex_hooks.values() for entry in entries)
-    assert codex_hooks["Stop"][0]["hooks"][0]["timeout"] >= 86400
-    assert (PLUGIN / "codex-skills/codex-subagent/SKILL.md").read_text().startswith("---\nname: codex-subagent\n")
-    agy_server = json.loads((REPOSITORY / "plugins/codex-subagent-agy/mcp_config.json").read_text())["mcpServers"]["codex"]
-    assert agy_server["args"] == ["mcp", "--listen", "--host", "agy"]
 
 
 def test_a_codex_host_is_told_when_to_use_its_own_spawn_agent_instead(codex):
@@ -695,12 +605,13 @@ def test_codex_plugin_hooks_are_silent_without_jobs_and_deliver_with_them(codex,
         return subprocess.run(["sh", "-c", codex_hook_command(event)], input=payload, env=environment,
                               capture_output=True, text=True, timeout=30)
 
-    empty = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-state"), CODEX_SUBAGENT_BIN=str(CLI))
+    empty = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-state"), AGY_SUBAGENT_STATE=str(tmp_path / "empty-agy"),
+                 CODEX_SUBAGENT_BIN=str(CLI))
     done = run("Stop", empty, '{"session_id":"x"}')
     assert (done.returncode, done.stdout) == (0, "")
     view = api.start("ready", memory_choice="none", parent="session-c")
     codex.settle(view["job"])
-    missing = dict(os.environ, CODEX_SUBAGENT_BIN="/no/such/codex-subagent")
+    missing = dict(os.environ, CODEX_SUBAGENT_BIN="/no/such/codex-subagent", AGY_SUBAGENT_BIN="/no/such/agy-subagent")
     assert run("UserPromptSubmit", missing, '{"session_id":"session-c"}').stdout == ""
     done = run("UserPromptSubmit", dict(os.environ, CODEX_SUBAGENT_BIN=str(CLI)), '{"session_id":"session-c"}')
     assert "echo: ready" in json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]

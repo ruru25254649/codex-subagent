@@ -1,8 +1,9 @@
 """MCP binding of the common interface (stdio, newline-delimited JSON-RPC 2.0), for every kind.
 
-Tools mirror the CLI commands, named `<prefix>_<operation>`. A tool call that waits runs on its
-own thread, so the server keeps answering while `<prefix>_wait` (or, under `--listen`, a start or
-send) blocks.
+Tools mirror the CLI commands, named `<prefix>_<operation>`, except `wait`: nothing here waits for
+a subagent's report, since the host's hooks bring it (see `subagent_core.hostpush`). Start, send
+and answer return at once. Each call runs on its own thread, so the server keeps answering while
+a status that came again too soon is held until something changes.
 
 Who called is not always known here. A job's parent is, in this order: the kind's explicit
 variable (`CODEX_SUBAGENT_PARENT`, ...); the calling conversation the request names in its `_meta`
@@ -13,11 +14,11 @@ placeholder unique to this server. All but the explicit one and agy's are provis
 confirms or replaces them. Only a sure or a request-named parent has its updates delivered by the
 hooks before that.
 
-A host that runs tool calls in the background (agy, `background: always`) starts the server with
-`--listen`: the start and send calls then stay open until the subagent reports, and the
-descriptions that say otherwise are replaced. Schemas are the same in both modes. Every call that
-completes wakes an agy agent, so the call that delivers brings every update of the parent's
-subagents (see `subagent_core.family`); a call whose subagent's update went that way ends with it.
+The server notes how each start, send and answer call ended, under the host's ID for the call
+when the request has one (Claude Code's `claudecode/toolUseId`), and when one failed: the hooks
+end a reply made only of such calls without calling the model again (see `subagent_core.marks`).
+`--listen`, the old mode in which agy ran start and send in the background until a report, is
+accepted and ignored.
 
 A kind subclasses `McpServer` with its names, the parameters only it has and its own tools.
 """
@@ -32,16 +33,17 @@ import threading
 import time
 from types import ModuleType
 
-from . import fmt
+from . import family as families
+from . import fmt, marks
 from .api import DECISIONS, ApiError
-from .store import CALLER_GUESSED, CALLER_REPORTED, CALLER_UNKNOWN, PLACEHOLDER_PARENT
+from .store import CALLER_GUESSED, CALLER_REPORTED, CALLER_UNKNOWN, PLACEHOLDER_PARENT, StoreError
 
-WAIT_DEFAULT = 1800.0
-WAIT_MIN = 60.0     # a shorter wait only wakes the agent again for nothing
-WAIT_MAX = 3600.0
-RECHECK = 120.0     # a status asked again this soon, with nothing new, is polling
-LISTEN_MAX = 86000.0
+LOOK_AGAIN = 120.0  # a status asked again this soon, with nothing new, waits for something new
+HOLD_MAX = 600.0    # at most this long; within every host's tool-call timeout
+HOLD_POLL = 0.5
+NEUTRAL_OPERATIONS = ("start", "send", "answer")   # calls that leave the parent nothing to do
 AGY_CALLER = "antigravity.google/conversation_id"
+CLAUDE_CALL = "claudecode/toolUseId"
 
 
 def schema(properties: dict, required: tuple[str, ...] = ()) -> dict:
@@ -121,65 +123,21 @@ class McpServer:
         return ("an " if cls.TITLE[:1].lower() in "aeiou" else "a ") + cls.TITLE
 
     @classmethod
-    def instructions(cls, listen: bool = False) -> str:
+    def instructions(cls) -> str:
         p = cls.PREFIX
-        if listen:
-            return (
-                f"Run {cls.TITLE} as a subagent. {p}_start runs in the background until there is news (the "
-                "subagent's question, an important finding or its final answer) and returns it, with every other "
-                "update your subagents of any kind have. Routine progress does not wake you; "
-                f"{p}_status shows it. A long call means the subagent is still working: do not cancel it, and do "
-                f"not poll. {p}_send answers or redirects a job (it {cls.JOINS} a running turn, or starts the "
-                f"next turn of the same {cls.CONVERSATION}) and likewise returns with the next report, unless "
-                f"another call is already listening to that job. {p}_wait is rarely needed: it listens again "
-                "without sending a message."
-            )
         return (
             f"Run {cls.TITLE} as a subagent. {p}_start returns a job ID at once and the work continues in the "
-            "background. The subagent's questions, important findings and the final answer of each turn are "
-            f"delivered to you by themselves (with the {cls.NAME} plugin); routine progress is not, "
-            f"{p}_status shows it. Do not wait or poll for them: no {p}_wait or {p}_status loop, no sleep. When "
-            "you have nothing else to do, end your turn: the plugin keeps it open at no cost until a subagent "
-            "reports, and continues you with every update there is. "
-            f"{p}_send answers or redirects a job: it {cls.JOINS} a running turn, or starts the next turn of the "
-            f"same {cls.CONVERSATION}."
+            f"background; so do {p}_send (it answers or redirects a job: it {cls.JOINS} a running turn, or starts "
+            f"the next turn of the same {cls.CONVERSATION}) and {p}_answer. The subagent's questions, important "
+            "findings and the final answer of each turn reach you by themselves (with the subagents plugin), "
+            "with the latest progress of those still working; routine progress does not wake you. There is "
+            "nothing to wait for and nothing to poll: carry on with your own work, and when you have nothing "
+            f"else to do, end your turn; you are continued with the news. {p}_status shows a job's progress and "
+            "what it is doing; asked again soon with nothing new, it waits until something changes."
         )
 
     @classmethod
-    def listen_descriptions(cls) -> dict[str, str]:
-        p = cls.PREFIX
-        return {
-            f"{p}_start": (
-                f"Start {cls.a_title()} subagent on a task. The call runs in the background until there is news "
-                "(its question, an important finding or its final answer) and returns it, with any other update "
-                "your subagents have: a long call means it is still working, so do not cancel it. Carry on, or "
-                "end your turn; you are woken with the news. Write the prompt as a complete brief: the subagent "
-                "starts with no knowledge of this "
-                f"conversation. Choose its memory. Give it a name; {p}_status and {p}_events take the name while "
-                "this call is still running."
-            ),
-            f"{p}_send": (
-                f"Send a job another message. If its turn is running the message {cls.JOINS} it (use this to "
-                f"answer a question it pushed); otherwise it starts the next turn in the same {cls.CONVERSATION}, "
-                "with its context intact. Unless another call is already listening to the job, this call then "
-                "runs in the background until the subagent's next report and returns it; do not cancel it while "
-                "the subagent works."
-            ),
-            f"{p}_wait": (
-                f"Listen for a subagent's next update without sending it a message. Rarely needed: {p}_start "
-                f"and {p}_send already return with the next report. Use it when a subagent is still working "
-                "after an update and you have nothing to send it. Leave timeout_seconds out: it then runs until "
-                "there is news."
-            ),
-        }
-
-    @classmethod
-    def listen_job(cls) -> str:
-        return f"The job's name (usable while {cls.PREFIX}_start is still running), or its ID, e.g. {cls.EXAMPLE_ID}."
-
-    @classmethod
-    def tools(cls, listen: bool = False) -> list[dict]:
-        """The tool list; under `--listen`, with the descriptions of calls that stay open."""
+    def tools(cls) -> list[dict]:
         p = cls.PREFIX
         job = {"type": "string", "description": f"The job's name, or its ID from {p}_start, e.g. {cls.EXAMPLE_ID}."}
         listed = [
@@ -224,23 +182,11 @@ class McpServer:
                 }, ("job", "prompt")),
             },
             {
-                "name": f"{p}_wait",
-                "description": (
-                    "Wait until your subagents, of any kind, have news (a question, an important finding, a "
-                    "finished turn with its final answer) or the job stops working. Updates are delivered to you "
-                    "without this, also when you end your turn, so never use it to poll. With no job, listens to "
-                    "every job this session started."
-                ),
-                "inputSchema": schema({
-                    "job": job,
-                    "timeout_seconds": {"type": "number", "description": (
-                        f"At least {WAIT_MIN:.0f}, default {WAIT_DEFAULT:.0f}, at most {WAIT_MAX:.0f}.")},
-                }),
-            },
-            {
                 "name": f"{p}_status",
-                "description": ("Status, model, memory, context usage, latest progress note and unread updates of one "
-                                "job, or of every job this session started. For a look when you need one, not to poll."),
+                "description": ("Status, model, memory, context usage, what it is doing (tool calls, latest action), "
+                                "latest progress note and unread updates of one job, or of every job this session "
+                                "started. Asked again within two minutes with nothing new, it waits until a job "
+                                "pushes, sends progress or changes status."),
                 "inputSchema": schema({"job": job}),
             },
             {
@@ -250,7 +196,8 @@ class McpServer:
             },
             {
                 "name": f"{p}_events",
-                "description": "A job's journal: its messages, commands and tool calls, file changes. For checking on a long job.",
+                "description": ("A job's journal: its messages, commands and tool calls, file changes. For checking on a "
+                                "long job. With `after` and nothing new, asked again soon, it waits like status."),
                 "inputSchema": schema({"job": job, "after": {"type": "integer", "description": "Only events after this number."}}, ("job",)),
             },
             {
@@ -279,7 +226,7 @@ class McpServer:
             },
             *cls.own_tools(),
         ]
-        read_only = {f"{p}_{name}" for name in ("wait", "status", "result", "events", "memory_profiles", "models", "homes")}
+        read_only = {f"{p}_{name}" for name in ("status", "result", "events", "memory_profiles", "models", "homes")}
         for tool in listed:
             # Hosts use these to decide which calls need the user's approval.
             tool["annotations"] = (
@@ -287,21 +234,13 @@ class McpServer:
                 else {"readOnlyHint": False, "destructiveHint": tool["name"] in (f"{p}_cancel", f"{p}_stop"),
                       "openWorldHint": True}
             )
-        if listen:
-            overrides = cls.listen_descriptions()
-            for tool in listed:
-                tool["description"] = overrides.get(tool["name"], tool["description"])
-                if "job" in tool["inputSchema"]["properties"]:
-                    tool["inputSchema"]["properties"]["job"] = dict(job, description=cls.listen_job())
         return copy.deepcopy(listed)
+
 
     # -- one connection -------------------------------------------------------------------------
 
     def __init__(self, listen: bool = False, host: str | None = None) -> None:
-        # Listen mode is for a host that runs these tool calls as background tasks and wakes the
-        # agent when one completes (agy, `background: always`): starting or messaging a subagent is
-        # then also the call that brings back its next update, so nothing else has to wait for it.
-        self.listen = listen
+        del listen  # `--listen` (background calls that stay open until a report) is gone; accepted and ignored.
         self.host = host
         explicit = (os.environ.get(self.PARENT_ENV) or "").strip()
         detected, _ = (None, None) if explicit else self.api.detect_parent(host)
@@ -313,14 +252,16 @@ class McpServer:
             self.parent = f"{PLACEHOLDER_PARENT}{os.getpid()}-{secrets.token_hex(3)}"
             self.parent_provisional = CALLER_UNKNOWN
         self.started: list[str] = []
-        self._checked: dict[tuple, tuple[float, tuple]] = {}
+        self._looked: dict[tuple, tuple[float, tuple]] = {}
+        self._cancelled: set = set()
         self._out = threading.Lock()
+        self.hold_max = float(os.environ.get("SUBAGENTS_HOLD_MAX") or HOLD_MAX)
 
     def host_note(self) -> str:
         return self.HOST_NOTES.get(self.host or "", "")
 
     def listed_tools(self) -> list[dict]:
-        tools = self.tools(self.listen)
+        tools = self.tools()
         note = self.host_note()
         for tool in tools:
             if note and tool["name"] == f"{self.PREFIX}_start":
@@ -332,6 +273,13 @@ class McpServer:
             sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
+    def roots(self) -> list:
+        return [kind.Job.state_root() for kind in families.apis(self.api.API) if kind.Job.state_root().is_dir()]
+
+    def caller(self, request_meta: object) -> str:
+        named, _ = caller_in(request_meta)
+        return named if named and self.parent_provisional else self.parent
+
     def launch(self, a: dict, request_meta: object = None) -> dict:
         """Who a start call comes from, as `api.start` keywords, with the caller's `meta`."""
         parent, provisional = self.parent, self.parent_provisional
@@ -340,7 +288,7 @@ class McpServer:
             parent, provisional = named, None if sure else CALLER_REPORTED
         return {"parent": parent, "parent_provisional": provisional, "host": self.host or "mcp", "meta": a.get("meta")}
 
-    def call(self, name: str, a: dict, request_meta: object = None) -> str:
+    def call(self, name: str, a: dict, request_meta: object = None, request_id: object = None) -> str:
         api, p = self.api, self.PREFIX
         if a.get("job"):
             a = dict(a, job=api.resolve(a["job"], self.started))
@@ -348,36 +296,30 @@ class McpServer:
         if operation == "start":
             view = self.start_job(a, self.launch(a, request_meta))
             self.started.append(str(view["job"]))
-            if self.listen:
-                return self.heard(str(view["job"]), fmt.job_text(view))
-            return fmt.job_text(view) + "\nIts questions and final answer will be delivered to you; you need not wait for them."
-        if operation == "wait":
-            longest = LISTEN_MAX if self.listen else WAIT_MAX
-            timeout = min(longest, max(WAIT_MIN, float(a.get("timeout_seconds") or (longest if self.listen else WAIT_DEFAULT))))
-            if a.get("job"):
-                return fmt.wait_text(api.wait(a["job"], timeout=timeout))
-            if not self.started:
-                return "This session has started no job."
-            return fmt.wait_text(api.wait(jobs=list(dict.fromkeys(self.started)), timeout=timeout))
+            return fmt.job_text(view) + ("\nIts questions, findings and final answer reach you by themselves: carry "
+                                         "on, or end your turn when you have nothing else to do.")
         if operation == "send":
             view = api.send(a["job"], a["prompt"], queue=bool(a.get("queue")), model=a.get("model"),
                             effort=a.get("effort"))
-            if self.listen and not api.API.Job(str(view["job"])).listener_attached():
-                return self.heard(str(view["job"]), fmt.job_text(view))
             return fmt.job_text(view)
         if operation == "status":
-            views = [api.status(a["job"])] if a.get("job") else [api.status(job) for job in dict.fromkeys(self.started)]
-            if not views:
+            jobs = [a["job"]] if a.get("job") else list(dict.fromkeys(self.started))
+            if not jobs:
                 return "This session has started no job."
-            return "\n".join(fmt.job_text(view) for view in views) + self.polling(views)
+            note = self.held(self.caller(request_meta), ("status", *jobs), jobs, request_id)
+            return note + "\n".join(fmt.job_text(api.status(job)) for job in jobs)
         if operation == "result":
             value = api.result(a["job"], a.get("turn"))
             return value["final"] if value.get("final") is not None else str(value.get("note"))
         if operation == "events":
-            value = api.events(a["job"], int(a.get("after") or 0))
-            return "\n".join(
+            after = int(a.get("after") or 0)
+            note = ""
+            if after and not api.events(a["job"], after)["events"]:
+                note = self.held(self.caller(request_meta), ("events", a["job"], after), [a["job"]], request_id)
+            value = api.events(a["job"], after)
+            return note + ("\n".join(
                 f"{event['seq']}{'*' if event.get('push') else ''} {api.describe_event(event)}" for event in value["events"]
-            ) or "No events."
+            ) or "No events.")
         if operation in ("cancel", "stop"):
             return fmt.job_text(getattr(api, operation)(a["job"]))
         if operation == "answer":
@@ -389,50 +331,70 @@ class McpServer:
             return own
         raise ApiError(f"unknown tool: {name}")
 
-    def heard(self, job_id: str, first: str) -> str:
-        """Stay with a job until there is news, and return it with what the call itself did.
+    # -- a look that comes again too soon ---------------------------------------------------------
 
-        The news is every settled update of the parent's subagents, of any kind (see
-        `subagent_core.family`): whichever call or hook delivers first brings it all. When this
-        job's update went that way, the call ends with a line saying so.
-        """
-        value = self.api.wait(job_id, timeout=LISTEN_MAX, defer=True)
-        lines = [first]
-        if value["text"]:
-            lines.append(value["text"])
-        if job_id in value["working"]:
-            lines.append(f"It is still working. {self.PREFIX}_send answers it or gives it more to do and returns its "
-                         f"next update; {self.PREFIX}_wait only listens.")
-        else:
-            if not value["text"]:
-                lines.append("Its update has already reached you.")
-            lines += [fmt.job_text(view) for view in value["jobs"]]
-        return "\n".join(lines)
+    def _state(self, jobs: list[str]) -> tuple:
+        """What counts as a change: a push, a progress note, a status. Tool activity does not."""
+        state = []
+        for job_id in jobs:
+            job = self.api.API.Job(job_id)
+            try:
+                live = job.read().get("live") or {}
+                state.append((job_id, job.effective_status(), job.last_pushed(), live.get("last_progress_at")))
+            except StoreError:
+                state.append((job_id, "gone", None, None))
+        return tuple(state)
 
-    def polling(self, views: list[dict]) -> str:
-        """A note for an agent that asks for status again soon with nothing new: it is polling."""
-        key = tuple(view["job"] for view in views)
-        state = tuple(((view.get("live") or {}).get("last_seq"), view.get("status")) for view in views)
-        now = time.monotonic()
-        before = self._checked.get(key)
-        self._checked[key] = (now, state)
-        working = [view["job"] for view in views if view.get("status") in ("starting", "running")]
-        if not working or not before or now - before[0] > RECHECK or before[1] != state:
+    def held(self, caller: str, key: tuple, jobs: list[str], request_id: object = None) -> str:
+        """Hold a look that repeats the last one (same caller, same jobs) within LOOK_AGAIN seconds
+        when nothing has changed, a job is working and the user has not spoken since: until
+        something changes, the user speaks, or `hold_max` seconds. A note on it, or ""."""
+        now = time.time()
+        state = self._state(jobs)
+        before = self._looked.get((caller, key))
+        self._looked[(caller, key)] = (now, state)
+        if not before or now - before[0] > LOOK_AGAIN or before[1] != state:
             return ""
-        return (f"\nNothing has changed since you looked {now - before[0]:.0f} seconds ago. Do not poll: when you "
-                "have nothing else to do, end your turn. Questions, findings and final answers reach you by "
-                "themselves; progress shows here when you need to look.")
+        if not any(entry[1] in ("starting", "running") for entry in state):
+            return ""
+        roots = self.roots()
+        if marks.prompted_at(roots, caller) > before[0]:
+            return ""
+        began = time.monotonic()
+        while time.monotonic() - began < self.hold_max and request_id not in self._cancelled:
+            time.sleep(HOLD_POLL)
+            current = self._state(jobs)
+            if current != state or marks.prompted_at(roots, caller) > before[0]:
+                self._looked[(caller, key)] = (time.time(), current)
+                return (f"(Nothing had changed since you looked {now - before[0]:.0f} seconds before; this look "
+                        f"waited {time.monotonic() - began:.0f} seconds for a change.)\n")
+        return (f"(Nothing has changed for {time.monotonic() - began + now - before[0]:.0f} seconds. Updates reach "
+                "you by themselves: end your turn when you have nothing else to do.)\n")
+
+    # -- the wire --------------------------------------------------------------------------------
 
     def handle_call(self, request_id: object, params: dict) -> None:
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        name = str(params.get("name"))
+        request_meta = params.get("_meta")
         try:
-            text, failed = self.call(str(params.get("name")), arguments, params.get("_meta")), False
+            text, failed = self.call(name, arguments, request_meta, request_id), False
         except ApiError as exc:
             text, failed = f"error: {exc}", True
         except KeyError as exc:
             text, failed = f"error: missing argument {exc}", True
         except Exception as exc:
             text, failed = f"error: {type(exc).__name__}: {exc}", True
+        if name.startswith(self.PREFIX + "_") and name[len(self.PREFIX) + 1:] in NEUTRAL_OPERATIONS:
+            # For the hooks that decide whether the reply that made this call needs the model again.
+            roots = self.roots()
+            call_id = request_meta.get(CLAUDE_CALL) if isinstance(request_meta, dict) else None
+            marks.note_call(roots, call_id, not failed)
+            if failed:
+                marks.note_failed(roots, self.caller(request_meta))
+        if request_id in self._cancelled:
+            self._cancelled.discard(request_id)
+            return  # The host gave up on it; it expects no answer.
         self.write({"jsonrpc": "2.0", "id": request_id,
                     "result": {"content": [{"type": "text", "text": text}], "isError": failed}})
 
@@ -449,14 +411,17 @@ class McpServer:
                 continue
             method, request_id = message.get("method"), message.get("id")
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            if method == "notifications/cancelled" and params.get("requestId") is not None:
+                self._cancelled.add(params["requestId"])
+                continue
             if request_id is None:
-                continue  # Notifications need no answer.
+                continue  # Other notifications need no answer.
             if method == "initialize":
                 self.write({"jsonrpc": "2.0", "id": request_id, "result": {
                     "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": self.NAME, "version": self.VERSION},
-                    "instructions": "\n\n".join(filter(None, [self.instructions(self.listen), self.host_note()])),
+                    "instructions": "\n\n".join(filter(None, [self.instructions(), self.host_note()])),
                 }})
             elif method == "ping":
                 self.write({"jsonrpc": "2.0", "id": request_id, "result": {}})

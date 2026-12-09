@@ -1,14 +1,16 @@
 """All the subagents of one parent, of every kind: what the parent is to be told, and when.
 
-Every channel that wakes a parent (a host's Stop hook, a background MCP call, an explicit wait)
-goes through here, so that whatever wakes it brings everything there is:
+Every channel that wakes a parent (a host's Stop hook or listener, an explicit wait) goes
+through here, so that whatever wakes it brings everything there is:
 
 - the updates of all its subagents, Codex and agy alike, in one message, so a report of one kind
   is never held up behind a subagent of the other kind that is still working;
 - not the first update alone: while a subagent is still working, an update waits until no new
   one has come for a few seconds (`<PREFIX>_SETTLE`, default 5; at most 30 seconds after the
   first), so updates that come close together wake the parent once. A question or an approval
-  request, which blocks its subagent, goes at once.
+  request, which blocks its subagent, goes at once;
+- the latest progress of the subagents still working, when it is new since the parent last saw
+  it: progress never wakes the parent, but it comes along when something else does.
 
 Only one channel delivers a parent's batch: it takes every pending update of the family under
 one lock, and other channels find nothing left.
@@ -29,7 +31,6 @@ from .store import ACTIVE_STATUSES, Job, StoreError, _locked, _private_dir, _rea
 
 KIND_APIS = ("codex_subagent.api", "agy_subagent.api")   # in lock order
 SETTLE_LONGEST = 30.0
-DEFER = 0.3   # head start for the channel that has most reason to deliver
 STOPPED = 0.3   # how long nothing must have been working before that alone lets updates go
 STOP_MARK_TTL = 10.0   # the host runs the next hook of the same Stop as soon as one returns
 
@@ -110,11 +111,6 @@ class Family:
 
     def working(self, members=None) -> list[str]:
         return [job.id for _, job in (members or self.members()) if self._status(job) in ACTIVE_STATUSES[:2]]
-
-    def unattended(self, members=None) -> bool:
-        """A subagent is working and no call is waiting to bring back its report."""
-        return any(self._status(job) in ACTIVE_STATUSES[:2] and not job.listener_attached()
-                   for _, job in (members or self.members()))
 
     def signature(self, members=None) -> tuple:
         return tuple(sorted((job.id, job.last_pushed()) for _, job in (members or self.members())))
@@ -197,20 +193,16 @@ class Family:
 
     def listen(self, seconds: float, *, quiet: float, present: Callable[[], bool] = lambda: True,
                stay: Callable[[list, list[str]], bool] = lambda members, working: bool(working),
-               defer: Callable[[list[str]], bool] = lambda working: False, yield_to_others: bool = False,
-               poll: float = 0.1) -> list[tuple[object, list[dict]]]:
+               yield_to_others: bool = False, poll: float = 0.1) -> list[tuple[object, list[dict]]]:
         """Stay until the family has updates that have settled (or time is up), then take them all.
 
         Returns [] when `stay` (given the members and the IDs of those working) says there is no
         reason to stay with nothing pending, when time is up, when `present` says the host is gone,
-        or (`yield_to_others`) when another channel has delivered meanwhile. When `defer` says so,
-        a channel that has more reason to deliver (a call whose subagent has finished) gets
-        DEFER seconds to take settled updates first.
+        or (`yield_to_others`) when another channel has delivered meanwhile.
         """
         deadline = time.monotonic() + seconds
         settle = Settle(quiet)
         seen = self.cursor()
-        ready_since: float | None = None
         while True:
             if not present():
                 return []
@@ -219,18 +211,15 @@ class Family:
             working = self.working(members)
             if pending and (settle.ready(self.signature(members), urgent_now=any(urgent(e) for e in pending),
                                          working=bool(working)) or time.monotonic() >= deadline):
-                ready_since = ready_since or time.monotonic()
-                if not defer(working) or time.monotonic() - ready_since >= DEFER:
-                    taken = self.claim()
-                    if taken:
-                        return taken
-                    # Another channel took them.
-                    if yield_to_others:
-                        return []
-                    seen, settle, ready_since = self.cursor(), Settle(quiet), None
-                    continue
+                taken = self.claim()
+                if taken:
+                    return taken
+                # Another channel took them.
+                if yield_to_others:
+                    return []
+                seen, settle = self.cursor(), Settle(quiet)
+                continue
             elif not pending:
-                ready_since = None
                 if not stay(members, working) or time.monotonic() >= deadline:
                     return []
                 if yield_to_others and self.cursor(members) != seen:
@@ -251,6 +240,40 @@ def api_lock(root: Path, key: str) -> Iterator[bool]:
             yield True
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def still_working(family: Family) -> str:
+    """The subagents still working, each with its latest progress if the parent has not seen it yet.
+
+    Marks the progress shown as seen, so the next message carries only what is new.
+    """
+    lines = []
+    for _, job in family.members():
+        if Family._status(job) not in ACTIVE_STATUSES[:2]:
+            continue
+        try:
+            record = job.read()
+        except StoreError:
+            continue
+        live = record.get("live") if isinstance(record.get("live"), dict) else {}
+        name = f" \"{record['name']}\"" if record.get("name") else ""
+        line = f"- {job.id}{name}"
+        at = live.get("last_progress_at")
+        if live.get("last_progress") and at and at != _read_json_quiet(job.dir / "progress_seen.json"):
+            line += f" (progress {at}): {live['last_progress']}"
+            try:
+                _write_json(job.dir / "progress_seen.json", at)
+            except OSError:
+                pass
+        lines.append(line)
+    return "Still working:\n" + "\n".join(lines) if lines else ""
+
+
+def _read_json_quiet(path: Path) -> object:
+    try:
+        return _read_json(path)
+    except (StoreError, OSError, ValueError):
+        return None
 
 
 def render(batches: list[tuple[object, list[dict]]], *, headers: bool = True) -> str:

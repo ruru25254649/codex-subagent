@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "codex-subagent": {
+      "command": "codex-subagent",
+      "args": [
+        "mcp",
+        "--host",
+        "claude"
+      ]
+    },
+    "agy-subagent": {
+      "command": "agy-subagent",
+      "args": [
+        "mcp",
+        "--host",
+        "claude"
+      ]
+    }
+  }
+}

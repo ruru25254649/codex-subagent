@@ -148,9 +148,7 @@ class Cli:
         hook.set_defaults(json=False)
 
         mcp = commands.add_parser("mcp", help="serve the interface as an MCP server on stdio")
-        mcp.add_argument("--listen", action="store_true",
-                         help="for hosts that run tool calls in the background: start and send return "
-                              "when the subagent reports, not at once")
+        mcp.add_argument("--listen", action="store_true", help=argparse.SUPPRESS)  # gone in 0.7; ignored
         mcp.add_argument("--host", choices=HOSTS,
                          help="the host that runs this server: only its own session variable may name the caller")
         mcp.set_defaults(json=False)

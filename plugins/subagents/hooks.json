@@ -1,0 +1,37 @@
+{
+  "subagents": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/hook.sh agy PreInvocation",
+        "timeout": 20
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/hook.sh agy PostToolUse",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/hook.sh agy PostInvocation",
+        "timeout": 20
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/hook.sh agy Stop",
+        "timeout": 86400
+      }
+    ]
+  }
+}

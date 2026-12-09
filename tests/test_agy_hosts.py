@@ -16,8 +16,7 @@ from agy_subagent import api, hostpush, mcp, store
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CLI = REPOSITORY / "bin" / "agy-subagent"
-PLUGIN = REPOSITORY / "plugins" / "agy-subagent"
-AGY_PLUGIN = REPOSITORY / "plugins" / "agy-subagent-agy"
+PLUGIN = REPOSITORY / "plugins" / "subagents"
 
 
 STOPS = itertools.count()
@@ -188,7 +187,7 @@ def test_agy_hooks_bind_a_start_call_and_deliver_its_pushes(agy, monkeypatch, ca
     assert hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation}) == {}
 
 
-def test_agy_stop_holds_the_turn_only_for_a_subagent_no_call_waits_on(agy, monkeypatch, capsys):
+def test_agy_stop_holds_the_turn_while_a_subagent_works(agy, monkeypatch, capsys):
     conversation = "bbbbbbbb-2222-3333-4444-555555555555"
     stops = iter(range(100))
 
@@ -198,95 +197,76 @@ def test_agy_stop_holds_the_turn_only_for_a_subagent_no_call_waits_on(agy, monke
     assert hook(monkeypatch, capsys, "agy", "Stop", stop()) == {"decision": "stop"}  # No jobs.
     view = start("SLOW", parent=conversation)
     agy.settle(view["job"], "running")
-    monkeypatch.setenv("AGY_SUBAGENT_LISTEN", "30")
-    release = threading.Event()
-
-    def background_call():
-        with store.Job(view["job"]).listening():
-            release.wait(20)
-
-    listener = threading.Thread(target=background_call)
-    listener.start()
-    time.sleep(0.3)
-    began = time.monotonic()
-    assert hook(monkeypatch, capsys, "agy", "Stop", stop()) == {"decision": "stop"}  # The call brings the report.
-    assert time.monotonic() - began < 3
-    release.set()
-    listener.join()
     monkeypatch.setenv("AGY_SUBAGENT_LISTEN", "20")
     sender = threading.Timer(1.0, lambda: api.send(view["job"], "finish now"))
     sender.start()
-    output = hook(monkeypatch, capsys, "agy", "Stop", stop())  # Nothing listens now: the hook keeps the turn.
+    began = time.monotonic()
+    output = hook(monkeypatch, capsys, "agy", "Stop", stop())  # agy cannot be woken later: the hook keeps the turn.
     sender.join()
+    assert time.monotonic() - began > 0.9
     assert output["decision"] == "continue" and "steered: finish now" in output["reason"]
+    assert hook(monkeypatch, capsys, "agy", "Stop", stop()) == {"decision": "stop"}  # Delivered once; nothing works.
     cancelled = {"conversationId": conversation, "terminationReason": "USER_CANCELED"}
     assert hook(monkeypatch, capsys, "agy", "Stop", cancelled) == {"decision": "stop"}
+
+
+def agy_step(monkeypatch, capsys, conversation: str, number: int, calls: list[tuple[str, bool]], mcp_failed: bool = False):
+    """One model call of an agy agent: PreInvocation, its tool calls (name, failed) and PostInvocation."""
+    first = 10 * number
+    hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation, "invocationNum": number,
+                                                        "initialNumSteps": first})
+    for index, (name, failed) in enumerate(calls):
+        payload = {"conversationId": conversation, "stepIdx": first + 1 + index,
+                   "toolCall": {"id": f"t{number}-{index}", "name": name, "args": {}}}
+        if failed:
+            payload["error"] = "boom"
+        if mcp_failed and index == len(calls) - 1:
+            from subagent_core import marks
+            marks.note_failed([store.Job.state_root()], conversation)
+        assert hook(monkeypatch, capsys, "agy", "PostToolUse", payload) == {}
+    return hook(monkeypatch, capsys, "agy", "PostInvocation", {"conversationId": conversation, "invocationNum": number,
+                                                               "initialNumSteps": first})
+
+
+def test_agy_ends_a_step_that_only_started_or_messaged_subagents(agy, monkeypatch, capsys):
+    conversation = "cccccccc-2222-3333-4444-555555555555"
+    start_call = "mcp_agy_agy_start"
+    # No subagent of this conversation yet: nothing to wait for.
+    assert agy_step(monkeypatch, capsys, conversation, 0, [(start_call, False)]) == {}
+    view = start("SLOW", parent=conversation)
+    agy.settle(view["job"], "running")
+    assert agy_step(monkeypatch, capsys, conversation, 1, [(start_call, False), ("mcp_codex_codex_send", False)]) == {
+        "terminationBehavior": "terminate"}
+    # The step also ran a command, or a call failed (in agy's eyes or the server's): the model goes on.
+    assert agy_step(monkeypatch, capsys, conversation, 2, [(start_call, False), ("run_command", False)]) == {}
+    assert agy_step(monkeypatch, capsys, conversation, 3, [(start_call, True)]) == {}
+    assert agy_step(monkeypatch, capsys, conversation, 4, [(start_call, False)], mcp_failed=True) == {}
+    assert agy_step(monkeypatch, capsys, conversation, 5, []) == {}  # No tool call: agy stops by itself.
+    monkeypatch.setenv("SUBAGENTS_NEUTRAL", "0")
+    assert agy_step(monkeypatch, capsys, conversation, 6, [(start_call, False)]) == {}
 
 
 # -- plugins ---------------------------------------------------------------------------
 
 
-def test_plugin_manifests_are_consistent():
-    claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
-    codex = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
-    market = json.loads((REPOSITORY / ".claude-plugin/marketplace.json").read_text())
-    entry = {plugin["name"]: plugin for plugin in market["plugins"]}["agy-subagent"]
-    assert claude["name"] == codex["name"] == entry["name"] == "agy-subagent"
-    assert claude["version"] == codex["version"]
-    assert (REPOSITORY / entry["source"]).resolve() == PLUGIN
-    for key in ("hooks", "mcpServers", "skills"):
-        assert (PLUGIN / codex[key]).exists(), key
-    server = json.loads((PLUGIN / codex["mcpServers"]).read_text())["mcpServers"]["agy-subagent"]
-    assert server["command"] == "agy-subagent" and server["args"] == ["mcp", "--host", "codex"]
-    # Codex refuses unapproved MCP calls under approval_policy=never, and passes few variables.
-    assert server["default_tools_approval_mode"] == "approve"
-    assert {"MEM_PROFILE", "MEM_WORKSPACE", "MEM_MODE", "MEM_STATE_DIR", "MEM_FROZEN_MANIFEST",
-            "AGY_SUBAGENT_STATE"} <= set(server["env_vars"])
-    assert server["tool_timeout_sec"] > 3600  # agy_wait may block up to an hour.
-    claude_hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
-    (stop,) = claude_hooks["Stop"][0]["hooks"]
-    assert stop["asyncRewake"] is True and stop["timeout"] >= 86400
-    codex_hooks = json.loads((PLUGIN / codex["hooks"]).read_text())["hooks"]
-    assert set(codex_hooks) == set(claude_hooks) == {"PostToolUse", "UserPromptSubmit", "Stop"}
-    assert all("asyncRewake" not in entry["hooks"][0] for entries in codex_hooks.values() for entry in entries)
-    for name in ("skills/agy-subagent/SKILL.md", "codex-skills/agy-subagent/SKILL.md"):
-        assert (PLUGIN / name).read_text().startswith("---\nname: agy-subagent\n")
-
-
-def test_agy_plugin_is_consistent_with_the_others():
-    manifest = json.loads((AGY_PLUGIN / "plugin.json").read_text())
-    claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
-    assert manifest["name"] == claude["name"] == "agy-subagent" and manifest["version"] == claude["version"]
-    hooks = json.loads((AGY_PLUGIN / "hooks.json").read_text())["agy-subagent"]
-    assert set(hooks) == {"PreInvocation", "PostToolUse", "Stop"}  # No PreToolUse: it could deny tools on failure.
-    assert hooks["Stop"][0]["timeout"] >= 86400
-    server = json.loads((AGY_PLUGIN / "mcp_config.json").read_text())["mcpServers"]["agy"]
-    assert server["command"] == "agy-subagent" and server["args"] == ["mcp", "--listen", "--host", "agy"]
-    # agy runs these calls in the background, so the report that ends one wakes the agent.
-    assert {name: tool["background"] for name, tool in server["tools"].items()} == {
-        "agy_start": "always", "agy_send": "always", "agy_wait": "always"}
-    assert (AGY_PLUGIN / "skills/agy-subagent/SKILL.md").read_text().startswith("---\nname: agy-subagent\n")
-    codex_agy = json.loads((REPOSITORY / "plugins/codex-subagent-agy/hooks.json").read_text())["codex-subagent"]
-    assert json.dumps(codex_agy).replace("codex", "agy") == json.dumps(hooks).replace("codex", "agy")
-
-
 @pytest.mark.parametrize("event,expected", [("PreInvocation", "{}\n"), ("Stop", '{"decision":"stop"}\n')])
 def test_agy_plugin_shim_is_neutral_without_jobs_or_without_the_cli(agy, tmp_path, event, expected):
     def run(environment: dict) -> subprocess.CompletedProcess:
-        return subprocess.run(["sh", str(AGY_PLUGIN / "hook.sh"), event], input='{"conversationId":"x"}',
+        return subprocess.run(["sh", str(PLUGIN / "hooks/hook.sh"), "agy", event], input='{"conversationId":"x"}',
                               env=environment, capture_output=True, text=True, timeout=30)
 
-    done = run(dict(os.environ, AGY_SUBAGENT_STATE=str(tmp_path / "empty-state"), AGY_SUBAGENT_BIN=str(CLI)))
+    empty = dict(CODEX_SUBAGENT_STATE=str(tmp_path / "empty-codex"), AGY_SUBAGENT_STATE=str(tmp_path / "empty-state"))
+    done = run(dict(os.environ, **empty, AGY_SUBAGENT_BIN=str(CLI)))
     assert (done.returncode, done.stdout) == (0, expected)
-    start("x", parent="x")  # Jobs exist now, but the CLI cannot be found.
-    done = run(dict(os.environ, AGY_SUBAGENT_BIN="/no/such/agy-subagent"))
+    start("x", parent="x")  # Jobs exist now, but no command can be found.
+    done = run(dict(os.environ, AGY_SUBAGENT_BIN="/no/such/agy-subagent", CODEX_SUBAGENT_BIN="/no/such/codex-subagent"))
     assert (done.returncode, done.stdout) == (0, expected)
 
 
 def test_agy_plugin_shim_reaches_the_hook_through_the_cli(agy):
     view = start("ready", parent="conversation-9")
     agy.settle(view["job"])
-    done = subprocess.run(["sh", str(AGY_PLUGIN / "hook.sh"), "PreInvocation"], input='{"conversationId":"conversation-9"}',
+    done = subprocess.run(["sh", str(PLUGIN / "hooks/hook.sh"), "agy", "PreInvocation"], input='{"conversationId":"conversation-9"}',
                           env=dict(os.environ, AGY_SUBAGENT_BIN=str(CLI)), capture_output=True, text=True, timeout=30)
     (step,) = json.loads(done.stdout)["injectSteps"]
     assert "echo: ready" in step["systemMessage"]["systemMessage"]
@@ -305,10 +285,11 @@ def test_plugin_shims_are_silent_without_jobs_or_without_the_cli(agy, tmp_path, 
                    else ["sh", "-c", codex_hook_command("Stop")])
         return subprocess.run(command, input=payload, env=environment, capture_output=True, text=True, timeout=30)
 
-    environment = dict(os.environ, AGY_SUBAGENT_STATE=str(tmp_path / "empty-state"), AGY_SUBAGENT_BIN=str(CLI))
+    environment = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-codex"),
+                       AGY_SUBAGENT_STATE=str(tmp_path / "empty-state"), AGY_SUBAGENT_BIN=str(CLI))
     assert (run(environment, '{"session_id":"x"}').returncode, run(environment, "{}").stdout) == (0, "")
-    start("x", parent="x")  # Jobs exist now, but the CLI cannot be found.
-    environment = dict(os.environ, AGY_SUBAGENT_BIN="/no/such/agy-subagent")
+    start("x", parent="x")  # Jobs exist now, but no command can be found.
+    environment = dict(os.environ, AGY_SUBAGENT_BIN="/no/such/agy-subagent", CODEX_SUBAGENT_BIN="/no/such/codex-subagent")
     done = run(environment, '{"session_id":"x"}')
     assert (done.returncode, done.stdout) == (0, "")
 
@@ -355,7 +336,7 @@ def test_mcp_server_starts_waits_and_continues_a_job(agy):
         hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
         assert hello["serverInfo"]["name"] == "agy-subagent" and hello["protocolVersion"] == "2025-06-18"
         tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
-        assert {"agy_start", "agy_wait", "agy_send", "agy_status", "agy_result", "agy_cancel", "agy_stop",
+        assert {"agy_start", "agy_send", "agy_status", "agy_result", "agy_cancel", "agy_stop",
                 "agy_answer", "agy_models", "agy_memory_profiles", "agy_events"} == set(tools)
         assert tools["agy_start"]["inputSchema"]["required"] == ["prompt", "memory", "name"]
         assert tools["agy_status"]["annotations"]["readOnlyHint"] is True
@@ -366,13 +347,11 @@ def test_mcp_server_starts_waits_and_continues_a_job(agy):
         assert not failed and "memory review" in text and "model gemini-4-neon (low)" in text
         job_id = text.split()[0].rstrip(":")
         assert store.Job(job_id).read()["parent"].startswith("mcp-")
-        heard = ""
-        deadline = time.monotonic() + 15
-        while "finished turn 1" not in heard and time.monotonic() < deadline:
-            heard += client.tool("agy_wait", timeout_seconds=5)[0]
+        agy.settle(job_id)
+        heard = api.inbox(job_id=job_id)["text"]
         assert "reports a finding: step one" in heard and "echo: NOTIFY:step one" in heard
         assert "started a new turn" in client.tool("agy_send", job="mcp-job", prompt="again")[0]
-        assert "echo: again" in client.tool("agy_wait", job=job_id, timeout_seconds=10)[0]
+        agy.settle(job_id)
         assert client.tool("agy_result", job=job_id) == ("echo: again", False)
         assert job_id in client.tool("agy_status")[0]
         refused, failed = client.tool("agy_start", prompt="x", memory="missing", name="bad")
@@ -387,19 +366,23 @@ def test_mcp_server_starts_waits_and_continues_a_job(agy):
         client.close()
 
 
-def test_mcp_wait_answers_other_calls_meanwhile(agy):
-    client = McpClient()
+def test_mcp_status_asked_again_with_nothing_new_waits_for_a_change(agy, monkeypatch):
+    client = McpClient(SUBAGENTS_HOLD_MAX="20")
     try:
         client.request("initialize", {"protocolVersion": "2025-06-18"})
         text, _ = client.tool("agy_start", prompt="SLOW", memory="none", name="slow")
         job_id = text.split()[0].rstrip(":")
+        agy.settle(job_id, "running")
+        began = time.monotonic()
+        assert "running" in client.tool("agy_status", job=job_id)[0]  # A first look answers at once.
+        assert time.monotonic() - began < 2
         client.next += 1
-        waiting = client.next
-        client.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": waiting, "method": "tools/call", "params": {
-            "name": "agy_wait", "arguments": {"job": job_id, "timeout_seconds": 20}}}) + "\n")
+        looking = client.next
+        client.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": looking, "method": "tools/call", "params": {
+            "name": "agy_status", "arguments": {"job": job_id}}}) + "\n")
         client.process.stdin.flush()
-        time.sleep(0.5)
-        client.next += 1
+        time.sleep(1.0)
+        client.next += 1  # The look is held; other calls are answered meanwhile.
         client.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": client.next, "method": "tools/call", "params": {
             "name": "agy_send", "arguments": {"job": job_id, "prompt": "done"}}}) + "\n")
         client.process.stdin.flush()
@@ -408,7 +391,29 @@ def test_mcp_wait_answers_other_calls_meanwhile(agy):
             message = json.loads(client.process.stdout.readline())
             answers[message["id"]] = message["result"]["content"][0]["text"]
         assert "added to the running turn" in answers[client.next]
-        assert "steered: done" in answers[waiting]
+        assert answers[looking].startswith("(Nothing had changed since you looked") and job_id in answers[looking]
+        assert time.monotonic() - began > 1.0
+        agy.settle(job_id)
+        assert "Nothing" not in client.tool("agy_status", job=job_id)[0]  # Nothing works now: no reason to hold.
+    finally:
+        client.close()
+
+
+def test_mcp_status_is_not_held_after_the_user_spoke(agy):
+    from subagent_core import marks
+    client = McpClient(SUBAGENTS_HOLD_MAX="1.5", AGY_SUBAGENT_PARENT="conversation-h")
+    try:
+        client.request("initialize", {"protocolVersion": "2025-06-18"})
+        text, _ = client.tool("agy_start", prompt="SLOW", memory="none", name="slow")
+        job_id = text.split()[0].rstrip(":")
+        agy.settle(job_id, "running")
+        client.tool("agy_status", job=job_id)
+        marks.note_prompt([store.Job.state_root()], "conversation-h")
+        began = time.monotonic()
+        assert "Nothing" not in client.tool("agy_status", job=job_id)[0] and time.monotonic() - began < 2
+        began = time.monotonic()  # Again, with nothing new and no word from the user: held until the limit.
+        text = client.tool("agy_status", job=job_id)[0]
+        assert text.startswith("(Nothing has changed for") and time.monotonic() - began > 1.4
     finally:
         client.close()
 
@@ -421,30 +426,25 @@ def strip_descriptions(value):
     return value
 
 
-def test_mcp_for_agy_brings_back_the_report_and_says_when_to_use_invoke_subagent(agy):
-    """agy runs start and send in the background (`--listen`): the call completes with the report."""
+def test_mcp_for_agy_returns_at_once_and_says_when_to_use_invoke_subagent(agy):
+    """`--listen`, the old background mode, is accepted and changes nothing."""
     client = McpClient("--listen", "--host", "agy")
     try:
         hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
         listed = client.request("tools/list")["result"]["tools"]
         note = mcp.AgyMcp.HOST_NOTES["agy"]
-        assert "invoke_subagent" in note and hello["instructions"] == mcp.LISTEN_INSTRUCTIONS + "\n\n" + note
-        assert strip_descriptions(listed) == strip_descriptions(mcp.TOOLS)
+        assert "invoke_subagent" in note and hello["instructions"] == mcp.INSTRUCTIONS + "\n\n" + note
         tools = {tool["name"]: tool for tool in listed}
-        assert tools["agy_start"]["description"] == mcp.LISTEN_DESCRIPTIONS["agy_start"] + " " + note
-        assert tools["agy_send"]["description"] == mcp.LISTEN_DESCRIPTIONS["agy_send"]
-        assert tools["agy_start"]["description"].startswith("Start an Antigravity (agy) subagent")
+        assert tools["agy_start"]["description"] == {tool["name"]: tool for tool in mcp.TOOLS}["agy_start"]["description"] + " " + note
+        assert "agy_wait" not in tools
         began = time.monotonic()
         text, failed = client.tool("agy_start", prompt="SLOW NOTIFY:which branch?", memory="none", name="asker",
                                    meta={"lane": "a"})
-        assert not failed and time.monotonic() - began > 0.3
-        assert "ag-" in text and '"asker"' in text and "which branch?" in text and "It is still working." in text
+        assert not failed and time.monotonic() - began < 5
+        assert "ag-" in text and '"asker"' in text and "reach you by themselves" in text
         job_id = text.split()[0].rstrip(":")
         record = store.Job(job_id).read()
-        assert record["meta"] == {"lane": "a"} and record["parent"].startswith("mcp-")
-        assert record["parent_provisional"] == "placeholder"  # Until the PostToolUse hook binds it.
-        text, _ = client.tool("agy_send", job="asker", prompt="main")
-        assert "added to the running turn" in text and "steered: main" in text and "still working" not in text
+        assert record["meta"] == {"lane": "a"}
     finally:
         client.close()
 

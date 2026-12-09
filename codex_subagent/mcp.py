@@ -1,4 +1,4 @@
-"""MCP binding for Codex subagents (`codex-subagent mcp`, used by the agy plugin): the shared tools,
+"""MCP binding for Codex subagents (`codex-subagent mcp`, used by the subagents plugin): the shared tools,
 plus Codex's own start parameters and the `codex_models` and `codex_homes` tools."""
 from __future__ import annotations
 
@@ -72,9 +72,6 @@ class CodexMcp(McpServer):
 
 TOOLS = CodexMcp.tools()
 INSTRUCTIONS = CodexMcp.instructions()
-LISTEN_INSTRUCTIONS = CodexMcp.instructions(listen=True)
-LISTEN_DESCRIPTIONS = CodexMcp.listen_descriptions()
-LISTEN_JOB = CodexMcp.listen_job()
 
 
 def serve(listen: bool = False, host: str | None = None) -> int:

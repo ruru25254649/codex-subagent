@@ -5,25 +5,33 @@ own subagents:
 
 - while the parent works, a hook adds what was pushed at its next step (Claude Code and Codex
   `PostToolUse`/`UserPromptSubmit` as `additionalContext`, agy `PreInvocation` as a system step);
-- when the parent ends its turn with a subagent still working, the `Stop` hook stays behind as
-  the listener. Claude Code runs it in the background (`asyncRewake`) and wakes the agent when it
-  exits with status 2. Codex has no background hook: there `Stop` holds the turn open until the
-  subagent pushes, then continues the parent with the update (`decision: block`). agy has none
-  either: there the background tool call that started or messaged the subagent brings back its
-  report, and `Stop` holds the turn open only for a working subagent that no call is waiting on.
+- when the parent ends its turn with a subagent still working, one hook stays behind as the
+  listener. Claude Code runs it in the background (`asyncRewake`) and wakes the agent when it
+  exits with status 2. Codex and agy have no background hook that can wake an idle agent: there
+  `Stop` holds the turn open until the subagent pushes, then continues the parent with the update.
 
-A Stop is answered for all the parent's subagents of every kind, by one hook: the first that
-takes the parent's listener lock, and only once per Stop (hosts that run their Stop hooks one
-after another give the next hook the same payload; see `subagent_core.family`). What wakes the
-parent brings every update there is, after updates that come close together have settled.
+Starting, messaging or answering a subagent is not a reason to call the parent's model again: the
+call returns at once and the work goes on elsewhere. When a reply of the parent consists only of
+such calls and all of them succeeded, the hooks end the turn there instead of letting the host
+give the model their receipts (Claude Code: `PostToolUse` with `continue: false`, and a background
+`PostToolUse` hook takes over as the listener, since no `Stop` hook runs after that; agy:
+`PostInvocation` with `terminationBehavior: terminate`, then `Stop` holds as usual). A reply that
+also did something else, or a call that failed, goes back to the model as usual. Claude Code does
+this only in an interactive session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` ends when the turn
+does. `SUBAGENTS_NEUTRAL=0` turns it off; `SUBAGENTS_NEUTRAL=1` does it in any Claude Code session.
+
+One hook listens for a parent at a time: the one that takes the parent's listener lock (see
+`subagent_core.family`), for every kind; hosts that run a Stop's hooks one after another give the
+next hook the same payload, and that one finds the Stop answered. What wakes the parent brings
+every update there is, after updates that come close together have settled, and the latest
+progress of the subagents still working, when the parent has not seen it yet.
 
 Every pushed event is claimed once from the job store, so two channels never both deliver it. A
 hook must never break the host: any failure gives the host's neutral answer.
 
 The hooks also bind a job started through the MCP server to the conversation that made the call,
-which the server itself may not know (see `subagent_core.mcp`). A start call whose job cannot be
-found yet (a background call that has only been accepted, a server still preparing memory) is
-remembered as a claim and settled at that conversation's next hook event.
+which the server itself may not know (see `subagent_core.mcp`), and note when the user spoke to
+the parent (see `subagent_core.marks`).
 """
 from __future__ import annotations
 
@@ -33,12 +41,19 @@ import re
 import select
 import sys
 import time
+from pathlib import Path
 
 from . import family as families
+from . import marks
 from .api import Api, ApiError
 from .store import CALLER_REPORTED, CLAIM_TTL, StoreError, unbound
 
 HOSTS = ("claude", "codex", "agy")
+NEUTRAL_OPERATIONS = ("start", "send", "answer")
+TRANSCRIPT_WAIT = 4.0   # how long Claude Code may take to write the reply that made a call
+REST_WAIT = 10.0        # how long the background listener waits for the turn to be ended for it
+TRANSCRIPT_TAIL = 1 << 20
+STOP_REASON = "Subagent at work: Claude continues when it reports (type to go on meanwhile)."
 
 
 def _host_present(started_under: int) -> bool:
@@ -53,33 +68,119 @@ def _host_present(started_under: int) -> bool:
         return True
 
 
+def neutral_enabled() -> bool:
+    return os.environ.get("SUBAGENTS_NEUTRAL", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def claude_neutral() -> bool:
+    """Claude Code: only an interactive session (`claude -p` ends with the turn), unless forced."""
+    forced = os.environ.get("SUBAGENTS_NEUTRAL", "").strip().lower() in ("1", "true", "yes", "on")
+    return neutral_enabled() and (forced or os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "cli")
+
+
+def reply_tool_calls(transcript: object, tool_use_id: str, wait: float = TRANSCRIPT_WAIT) -> list[tuple[str, str]] | None:
+    """The tool calls (ID, name) of the Claude Code reply that made `tool_use_id`, from its transcript.
+
+    Claude Code writes the reply once it is complete, as one entry per content block, all with the
+    message's ID and stop reason, and a moment after the calls may have run. None when the reply
+    does not show up in time.
+    """
+    if not isinstance(transcript, str) or not transcript:
+        return None
+    deadline = time.monotonic() + wait
+    found_at = None
+    while True:
+        entries = _tail_entries(Path(transcript))
+        message_id = None
+        for entry in entries:
+            message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+            content = message.get("content") if isinstance(message.get("content"), list) else []
+            if any(isinstance(block, dict) and block.get("id") == tool_use_id for block in content) and message.get("stop_reason"):
+                message_id = message.get("id")
+        if message_id:
+            if found_at is None:
+                found_at = time.monotonic()  # Its other blocks are written right after; read once more.
+            elif time.monotonic() - found_at >= 0.2:
+                calls = []
+                for entry in entries:
+                    message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+                    if message.get("id") != message_id or not isinstance(message.get("content"), list):
+                        continue
+                    calls += [(str(block.get("id")), str(block.get("name"))) for block in message["content"]
+                              if isinstance(block, dict) and block.get("type") == "tool_use"]
+                return list(dict.fromkeys(calls))
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def _tail_entries(path: Path) -> list[dict]:
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - TRANSCRIPT_TAIL))
+            data = handle.read()
+    except OSError:
+        return []
+    lines = data.split(b"\n")
+    if size > TRANSCRIPT_TAIL:
+        lines = lines[1:]  # The first may be cut.
+    entries = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            entries.append(value)
+    return entries
+
+
 class HostPush:
-    def __init__(self, api: Api, *, cli: str, start_tool: str, environment_prefix: str):
+    """The hooks of every host, for every kind; `api` is the kind whose command runs them."""
+
+    def __init__(self, api: Api, **_ignored: object):
         self.api = api
-        self.Job = api.Job
-        self.cli = cli                    # e.g. codex-subagent
-        self.start_tool = start_tool      # the MCP tool that starts a job, e.g. codex_start
-        self.prefix = environment_prefix  # e.g. CODEX_SUBAGENT
-        self.header = api.header()
-        self.job_in_text = re.compile(r"\b" + re.escape(api.Job.PREFIX) + r"[0-9a-f]{8}\b")
+        self.kinds = families.apis(api)
+        self.prefix = api.ENV_PREFIX
+        tools = "|".join(re.escape(kind.TOOL_PREFIX) for kind in self.kinds)
+        self.neutral_tool = re.compile(rf"(?:^|_)({tools})_(?:{'|'.join(NEUTRAL_OPERATIONS)})$")
+        self.start_tool = re.compile(rf"(?:^|_)({tools})_start$")
+        self.job_in_text = re.compile(r"\b(?:" + "|".join(re.escape(kind.Job.PREFIX) for kind in self.kinds) + r")[0-9a-f]{8}\b")
 
-    # -- what there is to deliver ----------------------------------------------------------
+    # -- where things are ----------------------------------------------------------------------
 
-    def _message(self, parent: str) -> tuple[str, list[str]]:
-        """Unread pushes of one parent as text, and the jobs that are still working."""
-        if not self.Job.has_jobs(parent):
-            return "", []
-        value = self.api.inbox(parent)
-        text = self.header + value["text"] if value["text"] else ""
-        if text and value["active"]:
-            text += "\nStill working: " + ", ".join(value["active"]) + "."
-        return text, list(value["active"])
+    def roots(self) -> list[Path]:
+        """The state roots of the kinds in use here."""
+        return [kind.Job.state_root() for kind in self.kinds if kind.Job.state_root().is_dir()]
+
+    def kind_of(self, tool_prefix_or_job: str):
+        for kind in self.kinds:
+            if tool_prefix_or_job in (kind.TOOL_PREFIX,) or tool_prefix_or_job.startswith(kind.Job.PREFIX):
+                return kind
+        return None
+
+    def has_jobs(self, parent: str) -> bool:
+        return any(kind.Job.has_jobs(parent) for kind in self.kinds)
 
     def family(self, parent: str) -> "families.Family":
-        return families.Family({parent}, families.apis(self.api))
+        return families.Family({parent}, self.kinds)
 
-    def _listen(self, parent: str, seconds: float, *, yield_to_others: bool = False, stay=None,
-                defer: bool = False) -> str:
+    # -- what there is to deliver ----------------------------------------------------------------
+
+    def _message(self, parent: str) -> str:
+        """Every unread push of the parent's subagents, now (no settling: the parent is working)."""
+        if not self.has_jobs(parent):
+            return ""
+        family = self.family(parent)
+        text = families.render(family.claim())
+        if text:
+            still = families.still_working(family)
+            text += ("\n" + still) if still else ""
+        return text
+
+    def _listen(self, parent: str, seconds: float, *, yield_to_others: bool = False, stay=None) -> str:
         """Stay until a subagent of this parent, of any kind, has something for it, and return it all.
 
         Returns "" when no job is working any more (or `stay` says so), when the host is gone, when
@@ -90,12 +191,11 @@ class HostPush:
         batches = family.listen(
             seconds, quiet=families.settle_seconds(self.prefix), present=lambda: _host_present(host),
             stay=stay or (lambda members, working: bool(working)), yield_to_others=yield_to_others,
-            defer=lambda working: defer,
         )
         text = families.render(batches)
-        working = family.working()
-        if text and working:
-            text += "\nStill working: " + ", ".join(working) + "."
+        if text:
+            still = families.still_working(family)
+            text += ("\n" + still) if still else ""
         return text
 
     def _stop(self, parent: str, payload: dict, *, sequential: bool, **listening) -> str:
@@ -123,14 +223,16 @@ class HostPush:
     def _listen_seconds(self) -> float:
         return float(os.environ.get(f"{self.prefix}_LISTEN", "86000"))
 
-    def _unbound_named(self, parent: str, name: str, since: float) -> str | None:
-        """The newest job called `name`, created since `since` (epoch seconds), that no host hook has
-        bound yet and that may be `parent`'s. A job whose start request named another conversation
-        is that one's, not a candidate.
+    # -- whose job it is -------------------------------------------------------------------------
+
+    def _unbound_named(self, kind, parent: str, name: str, since: float) -> str | None:
+        """The newest job of `kind` called `name`, created since `since` (epoch seconds), that no
+        host hook has bound yet and that may be `parent`'s. A job whose start request named another
+        conversation is that one's, not a candidate.
         """
         since_text = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))  # job records keep seconds
         found = []
-        for job in self.Job.all_jobs():
+        for job in kind.Job.all_jobs():
             try:
                 record = job.read()
             except StoreError:
@@ -144,29 +246,31 @@ class HostPush:
 
     def _bind(self, job_ids: list[str], parent: str, host: str) -> None:
         for job_id in job_ids:
+            kind = self.kind_of(job_id)
+            if kind is None:
+                continue
             try:
-                self.api.adopt(job_id, parent, host)
+                kind.adopt(job_id, parent, host)
             except ApiError:
                 pass  # It belongs to a parent that was sure already.
 
-    def _adopt(self, parent: str, result: str, name: object, host: str, *, wait: float = 0.0,
+    def _adopt(self, kind, parent: str, result: str, name: object, host: str, *, wait: float = 0.0,
                remember: bool = False) -> None:
         """Bind the job a start call created to the conversation that made the call.
 
         The result names the job when the call has returned, even when it failed after creating
-        it. A call that runs in the background has only been accepted so far; then the job is the
-        newest unbound one with the name given in the call, once it exists. If it does not exist
-        within `wait` seconds and the call is still `remember`ed as pending, it is settled at a
-        later hook event.
+        it. Without it (a host whose hook does not see the result), the job is the newest unbound
+        one with the name given in the call, once it exists. If it does not exist within `wait`
+        seconds and the call is `remember`ed, it is settled at a later hook event.
         """
         job_ids = list(dict.fromkeys(self.job_in_text.findall(result)))
-        if job_ids or not isinstance(name, str) or not name:
+        if job_ids or kind is None or not isinstance(name, str) or not name:
             self._bind(job_ids, parent, host)
             return
         deadline = time.monotonic() + wait
         while True:
             # A job of this call was created moments ago; an older one of the same name is not it.
-            job_id = self._unbound_named(parent, name, time.time() - CLAIM_TTL)
+            job_id = self._unbound_named(kind, parent, name, time.time() - CLAIM_TTL)
             if job_id:
                 self._bind([job_id], parent, host)
                 return
@@ -175,28 +279,38 @@ class HostPush:
             time.sleep(0.2)
         if remember:
             try:
-                self.Job.add_claim(parent, name, host)
+                kind.Job.add_claim(parent, name, host)
             except (OSError, StoreError):
                 pass
 
     def _settle_claims(self, parent: str) -> None:
         """Bind the jobs of earlier start calls of this parent that have appeared since."""
-        claims = self.Job.claims(parent)
-        if not claims:
-            return
-        settled = []
-        for claim in claims:
-            at = float(claim.get("at") or 0)
-            if time.time() - at > CLAIM_TTL:
-                settled.append(claim)
+        for kind in self.kinds:
+            claims = kind.Job.claims(parent)
+            if not claims:
                 continue
-            # Only a job created after the call was made.
-            job_id = self._unbound_named(parent, str(claim.get("name")), at - 1)
-            if job_id:
-                self._bind([job_id], parent, str(claim.get("host") or ""))
-                settled.append(claim)
-        if settled:
-            self.Job.drop_claims(parent, settled)
+            settled = []
+            for claim in claims:
+                at = float(claim.get("at") or 0)
+                if time.time() - at > CLAIM_TTL:
+                    settled.append(claim)
+                    continue
+                # Only a job created after the call was made.
+                job_id = self._unbound_named(kind, parent, str(claim.get("name")), at - 1)
+                if job_id:
+                    self._bind([job_id], parent, str(claim.get("host") or ""))
+                    settled.append(claim)
+            if settled:
+                kind.Job.drop_claims(parent, settled)
+
+    def _adopt_from_response(self, parent: str, tool: str, response: object, host: str) -> None:
+        """A host whose hook sees the call's result (Claude Code, Codex): it names the job, if one
+        was created, even when starting it failed."""
+        match = self.start_tool.search(tool)
+        if not match:
+            return
+        text = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)
+        self._adopt(self.kind_of(match.group(1)), parent, text or "", None, host)
 
     # -- Claude Code -------------------------------------------------------------------------
 
@@ -207,10 +321,54 @@ class HostPush:
             return None
         if payload.get("agent_id"):
             return None  # A Claude Code subagent's own events; the job belongs to the session's main agent.
-        text, _ = self._message(parent)
+        if event == "UserPromptSubmit":
+            marks.note_prompt(self.roots(), parent)
+        if event == "PostToolUse":
+            tool = str(payload.get("tool_name") or "")
+            self._adopt_from_response(parent, tool, payload.get("tool_response"), "claude")
+            if self.neutral_tool.search(tool) and self._claude_rests(parent, payload):
+                return {"continue": False, "stopReason": STOP_REASON}
+        text = self._message(parent)
         if not text:
             return None
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+
+    def _claude_rests(self, parent: str, payload: dict) -> bool:
+        """Whether this call ends the turn: its reply made only start, send and answer calls, all
+        of them have succeeded, and a subagent of the parent is at work."""
+        if not claude_neutral():
+            return False
+        call_id = payload.get("tool_use_id")
+        roots = self.roots()
+        if not isinstance(call_id, str) or marks.call_ok(roots, call_id) is not True:
+            return False
+        calls = reply_tool_calls(payload.get("transcript_path"), call_id)
+        if not calls or call_id not in (cid for cid, _ in calls):
+            return False
+        if not all(self.neutral_tool.search(name) for _, name in calls):
+            return False
+        if not all(marks.call_ok(roots, cid) is True for cid, _ in calls):
+            return False  # One is still running (its own hook decides) or failed (the model must see it).
+        if not self.family(parent).members():
+            return False
+        marks.note_rest(roots, parent, call_id)
+        return True
+
+    def claude_listen_after(self, payload: dict) -> str:
+        """The background hook of a start, send or answer call: once the call has ended the turn,
+        it is the listener (no Stop hook runs then). A returned text wakes the agent."""
+        parent = payload.get("session_id")
+        call_id = payload.get("tool_use_id")
+        if not isinstance(parent, str) or not parent or payload.get("agent_id") or not isinstance(call_id, str):
+            return ""
+        if not claude_neutral():
+            return ""
+        deadline = time.monotonic() + float(os.environ.get("SUBAGENTS_REST_WAIT") or REST_WAIT)
+        while not marks.rested(self.roots(), parent, call_id):
+            if time.monotonic() >= deadline:
+                return ""  # The reply goes on; its Stop hook listens when it ends.
+            time.sleep(0.1)
+        return self._stop(parent, payload, sequential=False)
 
     def claude_stop(self, payload: dict) -> str:
         """The parent ended its turn: listen in its place. A returned text wakes it (exit status 2)."""
@@ -226,21 +384,20 @@ class HostPush:
         if not isinstance(parent, str) or not parent:
             return None
         self._settle_claims(parent)
-        if event == "PostToolUse" and self.start_tool in str(payload.get("tool_name") or ""):
-            response = payload.get("tool_response")
-            text = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)
-            # Codex returns from the call only when the server has answered, and the answer names
-            # the job whenever one was created, even when starting it failed.
-            self._adopt(parent, text or "", None, "codex")
+        if event == "UserPromptSubmit":
+            marks.note_prompt(self.roots(), parent)
+        if event == "PostToolUse":
+            # Codex returns from the call only when the server has answered.
+            self._adopt_from_response(parent, str(payload.get("tool_name") or ""), payload.get("tool_response"), "codex")
         if event in ("PostToolUse", "UserPromptSubmit"):
-            text, _ = self._message(parent)
+            text = self._message(parent)
             if not text:
                 return None
             return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
         if event == "Stop":
             # Codex cannot wake an idle agent later: hold the turn open while a subagent works.
             # Whether Codex runs a Stop's hooks in parallel is not documented; its payload names the turn.
-            text = self._stop(parent, payload, sequential="turn_id" in payload, yield_to_others=True)
+            text = self._stop(parent, payload, sequential="turn_id" in payload)
             if text:
                 return {"decision": "block", "reason": text}
         return None
@@ -253,41 +410,64 @@ class HostPush:
             return {}
         self._settle_claims(parent)
         if event == "PostToolUse":
-            call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-            arguments = call.get("args") if isinstance(call.get("args"), dict) else {}
-            # Eager MCP tools are called as mcp_<server>_<tool>; lazy ones through call_mcp_tool.
-            tool = f"{call.get('name')} {arguments.get('ToolName')}"
-            if self.start_tool in tool:
-                # Also a call that failed: it may have created its job before failing.
-                inner = arguments.get("Arguments", arguments)
-                if isinstance(inner, str):
-                    try:
-                        inner = json.loads(inner)
-                    except ValueError:
-                        inner = {}
-                name = inner.get("name") if isinstance(inner, dict) else None
-                result = f"{payload.get('result') or ''}\n{payload.get('error') or ''}"
-                # A call that failed without naming a job created none: nothing to wait for.
-                self._adopt(parent, result, name, "agy", remember=not payload.get("error"),
-                            wait=float(os.environ.get(f"{self.prefix}_ADOPT_WAIT", "4")))
+            self._agy_tool_used(parent, payload)
             return {}
         if event == "PreInvocation":
-            text, _ = self._message(parent)
+            if payload.get("invocationNum") == 0:
+                marks.note_prompt(self.roots(), parent)  # A turn starts with what the user said.
+            marks.note_invocation(self.roots(), parent)
+            text = self._message(parent)
             # No `metadata` on the step: agy 1.5.22 drops a step that has one.
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
+        if event == "PostInvocation":
+            return {"terminationBehavior": "terminate"} if self._agy_rests(parent, payload) else {}
         if event == "Stop":
             if payload.get("terminationReason") in ("USER_CANCELED", "ERROR", "MAX_TOKEN_BUDGET_EXCEEDED"):
                 return {"decision": "stop"}
-            # Normally the background call that started or messaged the subagent brings back its
-            # report and agy wakes the agent itself (not while a Stop hook runs, so this one yields
-            # as soon as a call has delivered). Only when nothing is waiting for a working subagent
-            # does it keep the turn open: a hook cannot wake an idle agy agent later.
-            text = self._stop(parent, payload, sequential=True, yield_to_others=True, defer=True,
-                              stay=lambda members, working: self.family(parent).unattended(members))
+            # agy cannot wake an idle agent later: hold the turn open while a subagent works.
+            text = self._stop(parent, payload, sequential=True)
             if text:
                 return {"decision": "continue", "reason": text}
             return {"decision": "stop"}
         return {}
+
+    def _agy_tool_used(self, parent: str, payload: dict) -> None:
+        call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        arguments = call.get("args") if isinstance(call.get("args"), dict) else {}
+        # Eager MCP tools are called as mcp_<server>_<tool>; lazy ones through call_mcp_tool.
+        tool = str(arguments.get("ToolName") or call.get("name") or "")
+        failed = bool(payload.get("error"))
+        # Every call, of any tool: PostInvocation must know what else the model did in the step.
+        marks.note_step(self.roots(), parent, payload.get("stepIdx"), bool(self.neutral_tool.search(tool)), not failed)
+        match = self.start_tool.search(tool)
+        if match:
+            # Also a call that failed: it may have created its job before failing.
+            inner = arguments.get("Arguments", arguments)
+            if isinstance(inner, str):
+                try:
+                    inner = json.loads(inner)
+                except ValueError:
+                    inner = {}
+            name = inner.get("name") if isinstance(inner, dict) else None
+            result = f"{payload.get('result') or ''}\n{payload.get('error') or ''}"
+            # A call that failed without naming a job created none: nothing to wait for.
+            self._adopt(self.kind_of(match.group(1)), parent, result, name, "agy", remember=not failed,
+                        wait=float(os.environ.get(f"{self.prefix}_ADOPT_WAIT", "4")))
+
+    def _agy_rests(self, parent: str, payload: dict) -> bool:
+        """Whether the model call that just ran made only start, send and answer calls, all of which
+        succeeded, so that calling the model again for their receipts can be skipped."""
+        first = payload.get("initialNumSteps")
+        if not neutral_enabled() or not isinstance(first, int):
+            return False
+        roots = self.roots()
+        calls = marks.steps_from(roots, parent, first)
+        if not calls or not all(call.get("neutral") and call.get("ok") for call in calls):
+            return False
+        failed = marks.failed_at(roots, parent)
+        if failed and failed >= marks.invocation_at(roots, parent):
+            return False  # The server answered one of them with an error.
+        return bool(self.family(parent).members())
 
     # -- entry point ---------------------------------------------------------------------------
 
@@ -295,11 +475,16 @@ class HostPush:
         neutral: dict | None = ({"decision": "stop"} if event == "Stop" else {}) if host == "agy" else None
         try:
             payload = json.loads(sys.stdin.read() or "null")
-            if host == "claude" and event == "Stop":
-                text = self.claude_stop(payload) if isinstance(payload, dict) else ""
+            if host == "claude" and event in ("Stop", "PostToolUseListener"):
+                if not isinstance(payload, dict):
+                    text = ""
+                elif event == "Stop":
+                    text = self.claude_stop(payload)
+                else:
+                    text = self.claude_listen_after(payload)
                 if text:
-                    # Status 2 with the message on stderr: blocks the stop, or wakes the agent
-                    # when Claude Code runs this hook in the background.
+                    # Status 2 with the message on stderr: wakes the agent (the hook runs in the
+                    # background), or blocks the stop.
                     sys.stderr.write(text + "\n")
                     sys.stderr.flush()
                     return 2

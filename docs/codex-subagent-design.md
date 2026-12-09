@@ -93,13 +93,16 @@ A pushed event is claimed under a lock, exactly once, by the first of:
      listener per parent (a lock); it leaves without claiming anything when the host that would
      read its output is gone. In `claude -p`, where there is no later turn to wake, Claude Code
      runs the same hook synchronously, so the run does not end before the subagent reports.
-   - agy has no background hook. There the listener is the tool call itself: the plugin's MCP
-     config marks `codex_start` and `codex_send` as `background: always` and starts the server
-     with `--listen`, so each of those calls completes when the subagent next reports, and agy
-     wakes the agent with the result, as it does for any background task. The `Stop` hook lets
-     the turn end whenever such a call is attached to every working job; only for a working
-     job that nothing is waiting on does it hold the turn and continue it with the push.
-3. an explicit `wait` / `codex_wait`, for scripts and hosts without the hooks.
+   - Codex and agy have no background hook: their `Stop` hook holds the turn while a job works
+     and continues it with the push. (Until 0.6, agy's listener was the tool call itself: start
+     and send ran as background calls, under `mcp --listen`, that completed when the subagent
+     reported. Each completed call ended a turn of its own, and they piled up with the calls;
+     0.7 dropped them.)
+   - A reply that only started, messaged or answered subagents ends the turn without a model
+     call for the receipts (Claude Code `PostToolUse` `continue: false`, after which a
+     background `PostToolUse` hook is the listener; agy `PostInvocation` `terminate`). See
+     [the reference](codex-subagent.md#a-start-is-not-a-reason-to-call-the-model).
+3. the command's `wait`, for scripts.
 
 A parent is identified by what its host exposes: `CLAUDE_CODE_SESSION_ID` and
 `ANTIGRAVITY_CONVERSATION_ID` in commands, `session_id` and `conversationId` in hooks. An MCP

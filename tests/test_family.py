@@ -55,12 +55,12 @@ def test_progress_is_recorded_for_a_look_and_never_pushed(codex, tmp_path):
     assert [push["event"]["type"] for push in value["pushes"]] == ["turn_completed"]
 
 
-def test_a_subagent_that_keeps_sending_progress_is_told_to_stop(codex):
+def test_progress_sent_too_often_draws_a_reminder(codex):
     view = api.start("x", memory_choice="none", parent="p")
     codex.settle(view["job"])
     job = store.Job(view["job"])
-    replies = [notify.record(job, {"message": f"step {n}", "kind": "progress"}, 7)[0] for n in range(4)]
-    assert "send no more" not in replies[2] and "send no more" in replies[3]
+    replies = [notify.record(job, {"message": f"step {n}", "kind": "progress"}, 7)[0] for n in range(2)]
+    assert "at most about every" not in replies[0] and "at most about every 10 minutes" in replies[1]
     reply, failed = notify.record(job, {"message": "the schema is wrong", "kind": "finding"}, 7)
     assert not failed and reply == "Delivered to the parent agent."
     pushed = [push["event"] for push in api.inbox(job_id=view["job"])["pushes"]]
@@ -129,7 +129,7 @@ def test_a_codex_parent_hears_its_agy_subagent_while_a_codex_subagent_still_work
     assert time.monotonic() - began < 15
     assert output["decision"] == "block"
     assert "Updates from agy subagents you started" in output["reason"] and "steered: finish now" in output["reason"]
-    assert f"Still working: {busy['job']}" in output["reason"]
+    assert f"Still working:\n- {busy['job']}" in output["reason"]
     assert api.status(busy["job"])["status"] == "running"
 
 
@@ -195,7 +195,7 @@ def test_hooks_of_one_stop_run_side_by_side_hold_once(codex, agy, monkeypatch):
     assert first.wait(timeout=30) == 0 and time.monotonic() - began >= 2.5
 
 
-# -- background calls (agy) ---------------------------------------------------------------------
+# -- the MCP server ----------------------------------------------------------------------------
 
 
 class McpClient:
@@ -241,51 +241,24 @@ def test_an_agy_caller_is_the_jobs_parent_from_the_start(codex):
     assert [job.id for job in store.jobs_of(conversation)] == [job_id]  # Its updates are delivered from the start.
 
 
-def test_background_calls_bring_close_updates_in_one_result(codex, monkeypatch):
-    monkeypatch.setenv("CODEX_SUBAGENT_SETTLE", "1.0")
-    client = McpClient("--listen", "--host", "agy")
-    conversation = "3333e4e9-006e-4f9a-98af-6a2efef6ebb7"
-    meta = {"antigravity.google/conversation_id": conversation}
-    try:
-        client.request("initialize", {"protocolVersion": "2025-06-18"})
-        calls = [client.send("tools/call", {"name": "codex_start", "arguments": {"prompt": "SLOW", "memory": "none",
-                                                                                 "name": name}, "_meta": meta})
-                 for name in ("one", "two")]
-        jobs = []
-        deadline = time.monotonic() + 15
-        while len(jobs) < 2 and time.monotonic() < deadline:
-            jobs = [job.id for job in store.jobs_of(conversation) if api.status(job.id)["status"] == "running"]
-            time.sleep(0.1)
-        api.send(jobs[0], "done")
-        time.sleep(0.3)
-        api.send(jobs[1], "done")
-        answers = {}
-        while len(answers) < 2:
-            message = client.read()
-            answers[message["id"]] = (time.monotonic(), message["result"]["content"][0]["text"])
-    finally:
-        client.close()
-    texts = [answers[call][1] for call in calls]
-    full = [text for text in texts if text.count("finished turn 1") == 2]
-    assert len(full) == 1, texts  # One call brings both reports...
-    (other,) = [text for text in texts if text is not full[0]]
-    assert "Its update has already reached you." in other  # ...the other ends at the same time.
-    assert abs(answers[calls[0]][0] - answers[calls[1]][0]) < 0.5
+def test_a_wake_brings_the_new_progress_of_those_still_working(codex, monkeypatch, capsys):
+    session = "019b0000-9999-2222-3333-444444444444"
+    busy = api.start("SLOW NOTIFY:progress: half of the files read", memory_choice="none", parent=session, name="reader")
+    done = api.start("SLOW", memory_choice="none", parent=session)
+    events_of(busy["job"], "notify")
+    codex.settle(done["job"], "running")
+    monkeypatch.setenv("CODEX_SUBAGENT_LISTEN", "20")
+    threading.Timer(0.5, lambda: api.send(done["job"], "finish")).start()
+    output = hook(hostpush, monkeypatch, capsys, "codex", "Stop", {"session_id": session, "turn_id": "a"})
+    assert f'Still working:\n- {busy["job"]} "reader" (progress ' in output["reason"]
+    assert output["reason"].rstrip().endswith("progress: half of the files read")
+    # Progress alone never wakes the parent, and what it has seen comes no more.
+    api.send(done["job"], "again")
+    output = hook(hostpush, monkeypatch, capsys, "codex", "Stop", {"session_id": session, "turn_id": "b"})
+    assert output["reason"].rstrip().endswith(f'- {busy["job"]} "reader"')
 
 
-def test_status_asked_again_soon_says_not_to_poll(codex):
-    client = McpClient("--host", "codex")
-    try:
-        client.request("initialize", {"protocolVersion": "2025-06-18"})
-        started = client.request("tools/call", {"name": "codex_start", "arguments": {
-            "prompt": "SLOW", "memory": "none", "name": "busy"}})["result"]["content"][0]["text"]
-        job_id = started.split()[0].rstrip(":")
-        codex.settle(job_id, "running")
-        status = [client.request("tools/call", {"name": "codex_status", "arguments": {}})["result"]["content"][0]["text"]
-                  for _ in range(2)]
-    finally:
-        client.close()
-    assert "Do not poll" not in status[0] and "Do not poll" in status[1]
-    wait = {tool["name"]: tool for tool in mcp.TOOLS}["codex_wait"]
-    assert wait["inputSchema"]["properties"]["timeout_seconds"]["description"].startswith("At least 60")
-    assert "end your turn" in mcp.INSTRUCTIONS and "Do not wait or poll" in mcp.INSTRUCTIONS
+def test_the_server_has_no_wait_and_tells_the_agent_to_end_its_turn():
+    tools = {tool["name"] for tool in mcp.TOOLS}
+    assert "codex_wait" not in tools and {"codex_start", "codex_send", "codex_status", "codex_answer"} <= tools
+    assert "end your turn" in mcp.INSTRUCTIONS and "nothing to poll" in mcp.INSTRUCTIONS

@@ -27,6 +27,10 @@ def job_text(view: dict) -> str:
     if view.get("meta"):
         lines.append("  meta: " + ", ".join(f"{key}={value}" for key, value in view["meta"].items()))
     live = view.get("live") or {}
+    if view.get("status") in ("starting", "running") and live.get("last_event"):
+        # What it is doing, from its journal: free, and current, unlike a progress note.
+        lines.append(f"  activity: {live.get('tool_calls') or 0} tool calls so far; last at {live.get('last_event_at')}: "
+                     f"{live['last_event']}")
     if live.get("last_progress"):
         lines.append(f"  progress ({live.get('last_progress_at')}): {live['last_progress']}")
     if view.get("undelivered_pushes"):

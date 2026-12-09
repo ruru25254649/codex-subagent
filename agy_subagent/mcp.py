@@ -1,4 +1,4 @@
-"""MCP binding for agy subagents (`agy-subagent mcp`, used by the Codex and agy plugins): the shared
+"""MCP binding for agy subagents (`agy-subagent mcp`, used by the subagents plugin): the shared
 tools, plus agy's own start parameters and the `agy_models` tool.
 
 Codex runs MCP servers outside its command sandbox, so a subagent started here can reach the
@@ -8,8 +8,7 @@ agy-subagent ones, so `inherit` sees the parent's memory profile. Jobs are bound
 conversation by the host's `PostToolUse` hook (Codex names its thread in `_meta` too, but only the
 hook's `session_id` is sure to be the one its other hooks deliver to).
 
-agy itself runs the server with `--listen` (see `subagent_core.mcp`); an agy parent also has
-subagents of its own, so it is told when to use which.
+An agy parent also has subagents of its own, so it is told when to use which.
 """
 from __future__ import annotations
 
@@ -79,9 +78,6 @@ class AgyMcp(McpServer):
 
 TOOLS = AgyMcp.tools()
 INSTRUCTIONS = AgyMcp.instructions()
-LISTEN_INSTRUCTIONS = AgyMcp.instructions(listen=True)
-LISTEN_DESCRIPTIONS = AgyMcp.listen_descriptions()
-LISTEN_JOB = AgyMcp.listen_job()
 
 
 def serve(listen: bool = False, host: str | None = None) -> int:

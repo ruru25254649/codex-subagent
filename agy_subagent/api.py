@@ -23,6 +23,7 @@ class AgyApi(Api):
     TITLE = "agy"
     COMMAND = "agy-subagent"
     ENV_PREFIX = "AGY_SUBAGENT"
+    TOOL_PREFIX = "agy"
     WORKER = "agy_subagent.worker"
     PARENT_ENV = "AGY_SUBAGENT_PARENT"
     HOST_ENV = "AGY_SUBAGENT_HOST"

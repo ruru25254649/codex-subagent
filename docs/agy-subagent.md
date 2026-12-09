@@ -26,12 +26,11 @@ instructions and the `agy_start` description tell the agent so.
 
 ## Install
 
-See the [README](../README.md): put `bin/agy-subagent` on PATH, then install the plugin for your
-host (`agy-subagent@subagents` in Claude Code and in Codex, where you then trust its hooks in
-`/hooks`; `plugins/agy-subagent-agy` in agy).
+See the [README](../README.md): put `bin/agy-subagent` on PATH, then install the `subagents`
+plugin in your host (in Codex, then trust its hooks in `/hooks`). It serves both kinds.
 
-The plugins contain no code of their own: a skill that teaches the agent the interface, hooks
-that deliver pushes, and (Codex, agy) the MCP server entry. They call the `agy-subagent` on PATH.
+The plugin contains no code of its own: skills that teach the agent the interface, the MCP
+server entries, and hooks that deliver pushes. It calls the `agy-subagent` on PATH.
 
 On Codex, mind what the plugin's MCP entry settles:
 
@@ -45,15 +44,14 @@ On Codex, mind what the plugin's MCP entry settles:
 - `mcp --host codex`: the server takes the calling thread from each request (`_meta.threadId`).
 - Codex trusts plugin hooks by content: after updating the plugin, trust its hooks again.
 
-On agy, the plugin runs `agy-subagent mcp --listen --host agy` and marks `agy_start`, `agy_send`
-and `agy_wait` as background tool calls, as `codex-subagent-agy` does for the `codex_*` tools
-([why](codex-subagent.md#the-subagent-reports-the-parent-does-not-listen)). An agy subagent
-loads your agy plugins too, so it can start agy subagents of its own; each of its sessions starts
-one more `agy-subagent mcp` process.
+On agy, the plugin runs `agy-subagent mcp --host agy` with the calls in the foreground: they
+return at once, and agy's `Stop` hook keeps the turn open while a subagent works (agy has no hook
+that wakes an idle agent). An agy subagent loads your agy plugins too, so it can start agy
+subagents of its own; each of its sessions starts one more `agy-subagent mcp` process.
 
 To update an installed plugin: `claude plugin marketplace update subagents` then
-`claude plugin update agy-subagent@subagents`; `codex plugin add agy-subagent@subagents` then
-trust the hooks again; `agy plugin install` the folder again. The CLI and MCP server are the
+`claude plugin update subagents@subagents`; `codex plugin add subagents@subagents` then trust
+the hooks again; `agy plugin install` the folder again. The CLI and MCP server are the
 checkout on PATH and need nothing.
 
 For memory, also:
@@ -65,16 +63,16 @@ agy plugin install /path/to/memory-framework/plugins/agy-mem
 
 ## The interface
 
-One set of operations, exposed twice: as CLI commands (used by the Claude Code plugin) and as
-MCP tools (`agy-subagent mcp`, used by the Codex and agy plugins).
+One set of operations, exposed twice: as CLI commands, for scripts and people, and as MCP tools
+(`agy-subagent mcp`, what agents use, in every host).
 
 | Operation | CLI | MCP tool | What it does |
 |---|---|---|---|
-| start | `start --name N --memory M PROMPT [options]` | `agy_start` | Start a subagent; returns at once (or, under `mcp --listen`, stays open in the background until it reports). Its reports reach the parent by themselves |
-| send | `send JOB PROMPT [--queue] [--model M] [--effort E]` | `agy_send` | Join the running turn, or start the next turn of the same agy conversation, switching model or effort from then on (under `mcp --listen`, stays open until the next report when nothing else is listening) |
-| wait | `wait [JOB] [--timeout S]` | `agy_wait` | Optional: block until the parent's subagents have news, or until no job is working |
+| start | `start --name N --memory M PROMPT [options]` | `agy_start` | Start a subagent; returns at once. Its reports reach the parent by themselves |
+| send | `send JOB PROMPT [--queue] [--model M] [--effort E]` | `agy_send` | Join the running turn, or start the next turn of the same agy conversation, switching model or effort from then on; returns at once |
+| wait | `wait [JOB] [--timeout S]` | | For scripts: block until the parent's subagents have news, or until no job is working |
 | inbox | `inbox [JOB] [--peek]` | | Unread pushes, without waiting |
-| status / list | `status JOB`, `list [--all]` | `agy_status` | State, model, memory, context usage, latest progress, unread pushes |
+| status / list | `status JOB`, `list [--all]` | `agy_status` | State, model, memory, context usage, what it is doing (tool calls, latest action), latest progress, unread pushes |
 | result | `result JOB [--turn N]` | `agy_result` | Full final answer of a turn |
 | events | `events JOB [--after N]` | `agy_events` | The job's journal: messages, tool calls, plans, memory |
 | cancel / stop | `cancel JOB`, `stop JOB` | `agy_cancel`, `agy_stop` | Interrupt the turn / end the agy process (the conversation stays resumable) |
@@ -155,16 +153,40 @@ when to use the tool. A question does not end its turn: the parent answers with 
 agy folds into the running turn.
 
 Delivery is the plugin's job, not the parent agent's. The parent starts a subagent and goes on
-working or ends its turn; it is never asked to wait, poll, or leave a listener running.
+working or ends its turn; it is never asked to wait, poll, or leave a listener running. This is
+the model of the hosts' own subagents (Claude Code's `Agent` tool, Codex's `multi_agent_v2`): the
+runtime puts the child's messages and final answer into the parent's context and wakes it.
 
 | Parent is... | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| working | `PostToolUse` hook adds the push to its context after the next tool call | the same | the background call below completes; agy tells the agent at its next step |
-| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) | `agy_start` and `agy_send` run as background tool calls that complete when the subagent reports; agy wakes the agent with the result. A working subagent no call waits on keeps the turn open through the `Stop` hook |
+| working | `PostToolUse` hook adds the push to its context after the next tool call | the same | `PreInvocation` hook adds it before the next model call |
+| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) | the same as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
 | typing a new prompt | `UserPromptSubmit` hook | the same | `PreInvocation` hook |
 
-Each push is delivered exactly once, by whichever path gets there first. `wait` (`agy_wait`)
-still exists for scripts and for hosts without the plugin.
+Each push is delivered exactly once, by whichever path gets there first. There is one listener
+per parent at a time, for both kinds: the hook that holds the parent's lock. The command's `wait`
+exists for scripts; the MCP server has no wait tool.
+
+### A start is not a reason to call the model
+
+`agy_start`, `agy_send` and `agy_answer` return at once. Their receipt alone gives the parent nothing
+to do, so a reply that made only such calls, all of which succeeded, ends the turn there instead
+of calling the model again over its whole context; the parent is continued when there is news.
+A reply that also did something else, or a call that failed, goes back to the model as usual.
+
+- Claude Code: the plugin's `PostToolUse` hook on those calls reads the reply from the transcript
+  (written a moment after the calls run) and, when the reply made only such calls and the server
+  noted each as done (`claudecode/toolUseId`), answers `continue: false`. No `Stop` hook runs
+  after that, so a second `PostToolUse` hook, run in the background (`asyncRewake`), becomes the
+  listener. Only in an interactive session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` would end.
+- agy: `PostToolUse` notes every tool call by step; `PostInvocation` answers
+  `terminationBehavior: terminate` when the model call that just ran made only such calls and
+  none failed. The `Stop` hook then holds the turn as usual.
+- Codex: not yet. Its `PostToolUse` takes `continue: false` too, but whether a `Stop` hook runs
+  after it is unverified, and without one nothing could continue the parent.
+
+`SUBAGENTS_NEUTRAL=0` turns this off; `SUBAGENTS_NEUTRAL=1` makes Claude Code do it outside an
+interactive session too.
 
 ### What wakes the parent, and when
 
@@ -172,25 +194,23 @@ Waking a parent costs it a whole step over its full context, so only what it mus
 
 - `notify_parent` takes a `kind`. `question` (the subagent is blocked until the parent decides)
   and `finding` (the parent must act on it now) are pushed. `progress` is not: it is recorded in
-  the journal and shown by `status` as the job's latest progress (`live.last_progress`), for the
-  parent or a monitor to look at, and never interrupts the parent. A subagent that sends more
-  than three in one turn is told to stop.
+  the journal and shown by `status` as the job's latest progress (`live.last_progress`), and it
+  comes along with the next update that wakes the parent anyway, once. A subagent that sends
+  progress notes less than ten minutes apart is reminded to send fewer; none is refused.
 - Updates that come close together wake the parent once. While a subagent of the parent is still
   working, an update is held until none has come for `AGY_SUBAGENT_SETTLE` seconds (default 5), and
   at most 30 seconds after the first. A question or an approval request goes at once, and so does
   everything when no subagent is working any more.
-- Whatever wakes the parent (a hook, a background call, `wait`) brings everything there is from
-  all the parent's subagents, Codex and agy alike, so a report is never held up behind a
-  subagent of the other kind that is still working. One hook answers each `Stop` for both kinds:
-  the first to take the parent's lock, once per `Stop` even on a host that runs its hooks one
-  after another.
-- On agy every background call that completes wakes the agent, so the call that delivers brings
-  the updates of the other jobs too, and a call whose job's update went that way ends with it.
-  A call whose job is still working keeps listening.
-- `agy_wait` is for scripts and hosts without the plugin. It waits at least 60 seconds (by default
-  1800; under `mcp --listen`, until there is news), and when nothing came it tells the agent to
-  end its turn rather than wait again. Status asked for again within two minutes with nothing new
-  says not to poll.
+- Whatever wakes the parent brings everything there is from all the parent's subagents, Codex
+  and agy alike, and lists those still working, each with its latest progress if the parent has
+  not seen it yet. One hook answers each `Stop` for both kinds: the first to take the parent's
+  lock, once per `Stop` even on a host that runs its hooks one after another.
+- `agy_status` shows what a subagent is doing without waking anything: its tool calls so far, its
+  latest action and when, and its latest progress note. Asked again within two minutes with
+  nothing new (no push, no progress note, no change of status; tool activity does not count),
+  while a subagent works and the user has not spoken since, the call waits until something
+  changes, for at most ten minutes (`SUBAGENTS_HOLD_MAX`). `agy_events` with `after` and no newer
+  events does the same.
 
 Jobs know their parent. The CLI takes `--parent`, else the host's session variable
 (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server
@@ -206,7 +226,7 @@ and never one that is not. Updates reach a provisional parent before that only w
 named it.
 
 The hook binds a start call that failed after creating its job, too. A start call whose job does
-not exist yet when the hook runs (agy runs the call in the background; the server may still be
+not exist yet when the hook runs (agy's hook does not see the result; the server may still be
 preparing memory) is remembered for ten minutes and bound at that conversation's next hook event.
 A job is addressed by its ID or by the `--name` it was given.
 
@@ -292,11 +312,18 @@ Claude Code 2.1.337 as parent (`claude -p`, Haiku, `--plugin-dir`): asked to giv
 the profile that fits a code-review question, it chose `code-review`, ended its turn, and the
 `Stop` hook brought back the subagent's answer.
 
-agy 1.5.26 as parent (`agy -p`, `gemini-4-neon` at `low`, the plugin's files as a workspace's
-`.agents` configuration), told to start a subagent with `agy_start` and end its turn: the
-subagent's `notify_parent` message completed the background call and woke the parent, which
-listened again with `agy_wait` and got the final answer. The job was bound to the parent's
-conversation (`host` agy, no `parent_provisional` left), with its `meta` kept and `live` current.
+Claude Code 2.1.340 as parent through the MCP tools (a stream-json session, so it outlives a
+turn; Haiku; `--plugin-dir plugins/subagents`; `SUBAGENTS_NEUTRAL=1` since such a session is not
+interactive), told to make `agy_start` the only call of its reply: the `PostToolUse` hook ended
+the turn right after the call, with no model call for the receipt; the background `PostToolUse`
+hook woke Claude with the subagent's answer, which it repeated. The job was bound to the session.
+
+agy 1.5.27 as parent (`agy -p`, `gemini-4-neon` at `low`, the plugin's hooks and servers as a
+workspace's `.agents` configuration), told to start a subagent with `agy_start` alone in a step:
+`PostInvocation` ended the step (`terminate`), so the model was not called for the receipt; the
+`Stop` hook (`TERMINAL_CUSTOM_HOOK`) held the turn for the 16 seconds the subagent took and
+continued the parent with its answer, which the parent quoted. Two model calls in all: the start
+and the answer. The job's parent was the calling conversation from the start.
 
 Installed for real (`mem` and the `mem-v4` agy plugin, the CLI on PATH, both host plugins, Codex
 hooks trusted by the user):
@@ -310,8 +337,10 @@ hooks trusted by the user):
   `codex app-server` until agy answered, so codex-subagent reported one turn whose final
   answer carried agy's; the agy job was bound to the Codex subagent's thread.
 
-Not verified: the interactive Claude Code and Codex TUIs, `--approvals ask` with a real
-permission prompt (agy was configured to always proceed).
+Not verified: the interactive Claude Code and Codex TUIs (and so Claude Code's ending of a turn
+made only of start calls, which needs an interactive session), what the user typing while
+agy's or Codex's `Stop` hook holds the turn does, `--approvals ask` with a real permission
+prompt (agy was configured to always proceed).
 
 ## Development
 

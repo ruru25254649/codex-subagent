@@ -66,6 +66,7 @@ class Api:
     TITLE = "subagent"            # how the parent is told about it: "Codex", "agy"
     COMMAND = "subagent"          # the CLI, e.g. codex-subagent
     ENV_PREFIX = "SUBAGENT"       # of the kind's environment variables, e.g. CODEX_SUBAGENT
+    TOOL_PREFIX = "subagent"      # of its MCP tools, e.g. codex (codex_start)
     WORKER = ""                   # module that runs one job, e.g. "codex_subagent.worker"
     PARENT_ENV = ""               # explicit parent ID, e.g. CODEX_SUBAGENT_PARENT; its host in HOST_ENV
     HOST_ENV = ""
@@ -426,7 +427,7 @@ class Api:
         return families.Family(parents, families.apis(self), pinned=[(self, job) for job in jobs])
 
     def wait(self, job_id: str | None = None, *, parent: str | None = None, timeout: float = 0,
-             poll: float = 0.1, jobs: list[str] | None = None, defer: bool = False) -> dict[str, object]:
+             poll: float = 0.1, jobs: list[str] | None = None) -> dict[str, object]:
         """Block until the parent's subagents have something for it, or until the jobs waited on
         stop working.
 
@@ -434,8 +435,7 @@ class Api:
         delivered yet (each event once, here or through a host hook): `pushes` of this kind,
         `other_kinds` by command (`agy-subagent`: [...]), all in `text`, after updates have settled
         (see `subagent_core.family`). With `job_id` the wait ends when that job is no longer
-        working, else when none is. `defer` lets other channels deliver first. `timeout` 0 waits
-        without limit.
+        working, else when none is. `timeout` 0 waits without limit.
         """
         selected = [self._job(job) for job in jobs] if jobs is not None else self._selected(job_id, parent)
         family = self.family(selected, None if job_id or jobs is not None else parent)
@@ -453,7 +453,7 @@ class Api:
                 marks.enter_context(job.listening())
             batches = family.listen(
                 timeout if timeout and timeout > 0 else float("inf"), quiet=families.settle_seconds(self.ENV_PREFIX),
-                stay=stay, poll=poll, defer=lambda working: defer and bool(mine & set(working)),
+                stay=stay, poll=poll,
             )
         working = family.working()
         reason = "push" if batches else (ended[0] if ended else "timeout")

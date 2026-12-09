@@ -72,6 +72,7 @@ class CodexApi(Api):
     TITLE = "Codex"
     COMMAND = "codex-subagent"
     ENV_PREFIX = "CODEX_SUBAGENT"
+    TOOL_PREFIX = "codex"
     WORKER = "codex_subagent.worker"
     PARENT_ENV = "CODEX_SUBAGENT_PARENT"
     HOST_ENV = "CODEX_SUBAGENT_HOST"
