@@ -24,6 +24,8 @@ def job_text(view: dict) -> str:
     lines = [f"{view['job']}{name}: {view['status']} - " + ", ".join(details)]
     if view.get("error"):
         lines.append(f"  error: {view['error']}")
+    if view.get("meta"):
+        lines.append("  meta: " + ", ".join(f"{key}={value}" for key, value in view["meta"].items()))
     if view.get("undelivered_pushes"):
         lines.append(f"  {view['undelivered_pushes']} update(s) not read yet")
     for key in ("note", "delivery"):

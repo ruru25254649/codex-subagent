@@ -5,7 +5,7 @@ and let it push messages to you while it works.
 
 | Subagent | Command | Parents | Underneath |
 |---|---|---|---|
-| OpenAI Codex | [`codex-subagent`](docs/codex-subagent.md) | Claude Code, Antigravity (agy) | `codex app-server`, one process per job |
+| OpenAI Codex | [`codex-subagent`](docs/codex-subagent.md) | Claude Code, Codex, Antigravity (agy) | `codex app-server`, one process per job |
 | Antigravity (agy) | [`agy-subagent`](docs/agy-subagent.md) | Claude Code, Codex | `agy acp`, one process per job |
 
 Per subagent the parent chooses its model and effort, and always its memory: `inherit` (the
@@ -40,8 +40,9 @@ claude plugin marketplace add ~/src/subagents
 claude plugin install codex-subagent@subagents
 claude plugin install agy-subagent@subagents
 
-# Codex: agy subagents; then trust the plugin's three hooks in Codex (/hooks)
+# Codex: both; then trust each plugin's three hooks in Codex (/hooks)
 codex plugin marketplace add ~/src/subagents
+codex plugin add codex-subagent@subagents
 codex plugin add agy-subagent@subagents
 
 # agy: Codex subagents
@@ -57,7 +58,7 @@ agy plugin install /path/to/memory-framework/plugins/agy-mem
 ```
 
 To update: `git pull` updates the commands. `claude plugin marketplace update subagents` and
-`claude plugin update <plugin>@subagents`; `codex plugin add agy-subagent@subagents`, then trust
+`claude plugin update <plugin>@subagents`; `codex plugin add <plugin>@subagents`, then trust
 its hooks again (Codex trusts hooks by content); `agy plugin install` again.
 
 ## Using it
@@ -82,7 +83,11 @@ $ codex-subagent send reviewer "No, skip generated files."
 `agy-subagent` works the same way. Both have the same commands (`start`, `send`, `wait`,
 `inbox`, `status`, `list`, `result`, `events`, `cancel`, `stop`, `compact`, `answer`,
 `memory-profiles`, `models`) and the same tools under `codex-subagent mcp` and `agy-subagent
-mcp` (`codex_start`, `agy_start`, ...). A subagent of one kind can start subagents of the other.
+mcp` (`codex_start`, `agy_start`, ...). A subagent can start subagents of either kind.
+
+Every job records its parent, so the jobs form a tree, and two fields for monitors: `meta`, the
+caller's own labels (`--meta KEY=VALUE`), and `live`, a one-line summary of the latest event
+with counts of compactions and tool calls. See [the job record](docs/codex-subagent.md#the-job-record).
 
 ## Layout
 
@@ -91,7 +96,7 @@ mcp` (`codex_start`, `agy_start`, ...). A subagent of one kind can start subagen
 | `subagent_core/` | What every kind shares: the job store, the operations, memory, push delivery through Claude Code, Codex and agy hooks, the CLI and the MCP server |
 | `codex_subagent/` | Codex: the worker that drives `codex app-server`, its options, homes and memory hooks |
 | `agy_subagent/` | agy: the worker that drives `agy acp`, its options, models and memory plugin |
-| `plugins/` | `codex-subagent` (Claude Code), `codex-subagent-agy` (agy), `agy-subagent` (Claude Code and Codex) |
+| `plugins/` | `codex-subagent` (Claude Code and Codex), `codex-subagent-agy` (agy), `agy-subagent` (Claude Code and Codex) |
 | `docs/` | Each command's reference, and the design notes |
 
 ## Development

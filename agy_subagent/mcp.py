@@ -52,13 +52,13 @@ class AgyMcp(McpServer):
         return [{"name": "agy_models", "description": "Models agy offers and the thinking levels each takes.",
                  "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}]
 
-    def start_job(self, a: dict) -> dict:
+    def start_job(self, a: dict, launch: dict) -> dict:
         return api.start(
             a["prompt"], memory_choice=a.get("memory"), cwd=a.get("cwd"), model=a.get("model"),
             effort=a.get("effort"), mode=a.get("mode"), memory_workspace=a.get("memory_workspace"),
             memory_mode=a.get("memory_mode"), approvals=a.get("approvals") or "decline",
             instructions=a.get("instructions"), name=a.get("name"),
-            turn_timeout=float(a.get("turn_timeout") or 0), parent=self.parent, host="mcp",
+            turn_timeout=float(a.get("turn_timeout") or 0), **launch,
         )
 
     def call_own(self, name: str, a: dict) -> str | None:
@@ -71,5 +71,5 @@ TOOLS = AgyMcp.tools()
 INSTRUCTIONS = AgyMcp.instructions()
 
 
-def serve(listen: bool = False) -> int:
-    return AgyMcp(listen).serve()
+def serve(listen: bool = False, host: str | None = None) -> int:
+    return AgyMcp(listen, host).serve()

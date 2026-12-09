@@ -4,7 +4,9 @@
       "command": "codex-subagent",
       "args": [
         "mcp",
-        "--listen"
+        "--listen",
+        "--host",
+        "agy"
       ],
       "timeoutSeconds": 86400,
       "tools": {

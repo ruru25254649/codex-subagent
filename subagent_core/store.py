@@ -4,14 +4,15 @@ Everything a caller, a worker or a host hook knows about a job is a file under
 one state directory, so no process has to stay alive to answer a question and
 any of them can be restarted:
 
-    <state>/jobs/<job>/job.json        spec, status, conversation, usage, last turn
+    <state>/jobs/<job>/job.json        spec, status, conversation, usage, last turn, meta, live
     <state>/jobs/<job>/events.jsonl    append-only journal, one numbered event per line
     <state>/jobs/<job>/events.seq      last event number (more than one process may append)
     <state>/jobs/<job>/delivered.json  highest pushed event already given to the parent
     <state>/jobs/<job>/commands/       requests for the worker (turn, interrupt, answer, stop)
     <state>/jobs/<job>/turns/<n>.md    full final answer of turn n
     <state>/jobs/<job>/worker.lock     held (flock) while the worker lives
-    <state>/parents/<parent>/<job>     index: jobs started by one parent agent
+    <state>/parents/<parent>/<job>     index: jobs started by one parent agent (once it is sure)
+    <state>/claims/<parent>.json       start calls of a parent whose job is not bound to it yet
 
 Each kind of subagent subclasses `Job` with its own job ID prefix and state directory.
 """
@@ -32,6 +33,20 @@ from typing import Iterator
 VERSION = 1
 ACTIVE_STATUSES = ("starting", "running", "idle")
 PLACEHOLDER_PARENT = "mcp-"
+CLAIM_TTL = 600.0    # seconds a start call waits to be matched with the job it created
+
+# `parent_provisional` in job.json: how a parent not yet confirmed by a host hook was found.
+# A host hook that sees the start call confirms or replaces it; a sure parent has no such key.
+CALLER_REPORTED = "call"          # the MCP request named its calling conversation (`_meta`)
+CALLER_GUESSED = "environment"    # the MCP server's environment names a conversation of its host
+CALLER_UNKNOWN = "placeholder"    # nothing: `parent` is a placeholder unique to the server
+INDEXED_PROVISIONAL = (CALLER_REPORTED,)   # trusted enough for its pushes to be delivered at once
+
+# `live` in job.json: a summary kept up to date with every event, so a monitor need not read the journal.
+LIVE_TEXT = 100
+EDGES = ("created", "send", "notify", "turn_completed")   # what passes between parent and subagent
+TOOL_EVENTS = ("command", "tool")
+COMPACTION_EVENTS = ("compacted",)
 
 
 class StoreError(Exception):
@@ -70,6 +85,60 @@ def _locked(path: Path, *, exclusive: bool = True) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def summary(event: dict) -> str:
+    """An event as one line of at most LIVE_TEXT characters: its type and what it is about."""
+    kind = str(event.get("type"))
+    detail: object = None
+    if kind in ("created", "send"):
+        detail = event.get("prompt")
+    elif kind == "notify":
+        detail = f"{event.get('kind') or 'progress'}: {event.get('message')}"
+    elif kind == "turn_completed":
+        detail = f"turn {event.get('turn')} {event.get('status')}"
+        if event.get("error"):
+            detail = f"{detail}, error {event['error']}"
+        elif event.get("final"):
+            detail = f"{detail}: {event['final']}"
+    elif kind == "command":
+        detail = event.get("command")
+    elif kind in ("tool", "tool_failed"):
+        detail = event.get("title")
+    elif kind == "message":
+        detail = event.get("text")
+    elif kind == "file_change":
+        detail = ", ".join(str(path) for path in event.get("paths") or [])
+    elif kind in ("failed", "error", "rejected"):
+        detail = event.get("error") or event.get("message")
+    elif kind in ("warning", "memory_missing"):
+        detail = event.get("message")
+    elif kind == "approval_request":
+        detail = event.get("summary")
+    elif event.get("turn") is not None:
+        detail = f"turn {event['turn']}"
+    text = kind + (": " + " ".join(str(detail).split()) if detail not in (None, "") else "")
+    return text if len(text) <= LIVE_TEXT else text[: LIVE_TEXT - 1] + "\u2026"
+
+
+def unbound(record: dict) -> bool:
+    """A job whose parent is not sure yet: no host hook has seen the call that started it."""
+    return bool(record.get("parent_provisional")) or str(record.get("parent") or "").startswith(PLACEHOLDER_PARENT)
+
+
+def _live(live: object, event: dict) -> dict[str, object]:
+    """`live` after one more event."""
+    value = dict(live) if isinstance(live, dict) else {"compacts": 0, "tool_calls": 0}
+    kind = event.get("type")
+    value["last_event_at"] = event.get("at")
+    value["last_event"] = summary(event)
+    if kind in EDGES:
+        value["last_edge"] = value["last_event"]
+    if kind in COMPACTION_EVENTS:
+        value["compacts"] = int(value.get("compacts") or 0) + 1
+    if kind in TOOL_EVENTS:
+        value["tool_calls"] = int(value.get("tool_calls") or 0) + 1
+    return value
 
 
 def parent_key(parent: str) -> str:
@@ -120,8 +189,15 @@ class Job:
         _private_dir(job.dir / "commands")
         _private_dir(job.dir / "turns")
         record = {"version": VERSION, "id": job.id, "created": now(), "updated": now(), **record}
+        if not record.get("parent_provisional"):
+            record.pop("parent_provisional", None)
+        if str(record.get("parent") or "").startswith(PLACEHOLDER_PARENT):
+            record["parent_provisional"] = CALLER_UNKNOWN
         _write_json(job.dir / "job.json", record)
-        if record.get("parent"):
+        provisional = record.get("parent_provisional")
+        if record.get("parent") and (not provisional or provisional in INDEXED_PROVISIONAL):
+            # Host hooks deliver a parent's pushes from this index: a guessed parent stays out of it
+            # until a hook confirms it, so a wrong guess cannot take another agent's updates.
             job._index(str(record["parent"]))
         return job
 
@@ -135,9 +211,14 @@ class Job:
         return value
 
     def update(self, **changes: object) -> dict[str, object]:
+        return self._change(changes)
+
+    def _change(self, changes: dict[str, object], drop: tuple[str, ...] = ()) -> dict[str, object]:
         with _locked(self.dir / "job.lock"):
             record = self.read()
             record.update(changes)
+            for key in drop:
+                record.pop(key, None)
             record["updated"] = now()
             _write_json(self.dir / "job.json", record)
             return record
@@ -147,24 +228,28 @@ class Job:
         (directory / self.id).touch(mode=0o600)
 
     def adopt(self, parent: str, host: str | None = None) -> dict[str, object]:
-        """Bind a job that was started without a known parent to the agent that started it."""
+        """Bind a job to the agent that started it, which a host hook has seen make the call.
+
+        A job started through an MCP server has only a provisional parent: a placeholder, or the
+        caller the server guessed. A host hook's sighting replaces or confirms it; a sure parent
+        is never replaced.
+        """
         record = self.read()
         previous = record.get("parent")
         if previous and previous != parent:
-            # An MCP server only knows a placeholder for its caller; a real identity replaces it.
-            if not str(previous).startswith(PLACEHOLDER_PARENT):
+            if not unbound(record):
                 raise StoreError(f"job {self.id} already belongs to parent {previous}")
-            placeholder = self.root / "parents" / parent_key(str(previous))
+            index = self.root / "parents" / parent_key(str(previous))
             try:
-                os.unlink(placeholder / self.id)
-                placeholder.rmdir()  # Only when no other job of that placeholder is left.
+                os.unlink(index / self.id)
+                index.rmdir()  # Only when no other job of that parent is left.
             except OSError:
                 pass
         self._index(parent)
         changes: dict[str, object] = {"parent": parent}
         if host:
             changes["host"] = host
-        return self.update(**changes)
+        return self._change(changes, drop=("parent_provisional",))
 
     # -- worker liveness -----------------------------------------------------
 
@@ -262,7 +347,26 @@ class Job:
                 handle.write(json.dumps(event, ensure_ascii=False) + "\n")
             with open(counter, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as handle:
                 handle.write(str(seq))
+            self._note_live(event)
             return event
+
+    def _note_live(self, event: dict[str, object]) -> None:
+        """Keep `live` in job.json up to date. Called under the events lock, so events are counted in order."""
+        try:
+            with _locked(self.dir / "job.lock"):
+                record = self.read()
+                live = record.get("live")
+                if not isinstance(live, dict):
+                    # A job from before `live` existed: count what its journal holds so far, once.
+                    live = None
+                    for earlier in self.events(0):
+                        live = _live(live, earlier)
+                else:
+                    live = _live(live, event)
+                record["live"] = live
+                _write_json(self.dir / "job.json", record)  # Not `updated`: that is the job's state.
+        except (OSError, StoreError, ValueError, TypeError):
+            pass  # A summary must never cost an event.
 
     def events(self, after: int = 0, *, push_only: bool = False) -> list[dict[str, object]]:
         found: list[dict[str, object]] = []
@@ -371,6 +475,44 @@ class Job:
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+    # -- start calls not yet matched with their job ------------------------------------
+
+    @classmethod
+    def _claims_path(cls, parent: str, root: Path | None) -> Path:
+        return (root or cls.state_root()) / "claims" / (parent_key(parent) + ".json")
+
+    @classmethod
+    def add_claim(cls, parent: str, name: str, host: str | None, root: Path | None = None) -> None:
+        """Remember that `parent` asked for a job called `name` that does not exist yet."""
+        path = cls._claims_path(parent, root)
+        _private_dir(path.parent)
+        with _locked(path.with_suffix(".lock")):
+            claims = [c for c in (_read_json(path) or []) if isinstance(c, dict) and c.get("name") != name]
+            claims.append({"name": name, "host": host, "at": time.time()})
+            _write_json(path, claims)
+
+    @classmethod
+    def claims(cls, parent: str, root: Path | None = None) -> list[dict[str, object]]:
+        """Open claims of a parent; cheap when there are none (one failed open)."""
+        try:
+            value = _read_json(cls._claims_path(parent, root))
+        except StoreError:
+            return []
+        return [c for c in value if isinstance(c, dict)] if isinstance(value, list) else []
+
+    @classmethod
+    def drop_claims(cls, parent: str, settled: list[dict[str, object]], root: Path | None = None) -> None:
+        path = cls._claims_path(parent, root)
+        with _locked(path.with_suffix(".lock")):
+            left = [c for c in (_read_json(path) or []) if isinstance(c, dict) and c not in settled]
+            if left:
+                _write_json(path, left)
+            else:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
     @classmethod
     def has_jobs(cls, parent: str, root: Path | None = None) -> bool:
         """Cheap check used by host hooks on every event."""
@@ -398,4 +540,12 @@ class Job:
                 removed += 1
             except (OSError, StoreError):
                 continue
+        stale = time.time() - CLAIM_TTL
+        try:
+            with os.scandir(base / "claims") as entries:
+                for entry in entries:
+                    if entry.name.endswith(".json") and entry.stat().st_mtime < stale:
+                        os.unlink(entry.path)
+        except OSError:
+            pass
         return removed

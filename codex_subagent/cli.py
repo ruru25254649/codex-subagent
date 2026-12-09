@@ -73,7 +73,7 @@ class CodexCli(Cli):
 
     def serve_mcp(self, arguments: argparse.Namespace) -> int:
         from . import mcp
-        return mcp.serve(arguments.listen)
+        return mcp.serve(arguments.listen, arguments.host)
 
 
 CLI = CodexCli(api, hostpush, __version__)

@@ -14,6 +14,11 @@ own subagents:
 
 Every pushed event is claimed once from the job store, so two channels never both deliver it. A
 hook must never break the host: any failure gives the host's neutral answer.
+
+The hooks also bind a job started through the MCP server to the conversation that made the call,
+which the server itself may not know (see `subagent_core.mcp`). A start call whose job cannot be
+found yet (a background call that has only been accepted, a server still preparing memory) is
+remembered as a claim and settled at that conversation's next hook event.
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ import sys
 import time
 
 from .api import Api, ApiError
-from .store import PLACEHOLDER_PARENT, StoreError
+from .store import CALLER_REPORTED, CLAIM_TTL, StoreError, unbound
 
 HOSTS = ("claude", "codex", "agy")
 
@@ -97,35 +102,80 @@ class HostPush:
     def _listen_seconds(self) -> float:
         return float(os.environ.get(f"{self.prefix}_LISTEN", "86000"))
 
-    def _adopt(self, parent: str, result: str, name: object, host: str) -> None:
-        """Bind the job a start call created to the conversation that made the call.
-
-        An MCP server cannot see which conversation called it; the host's hook can. The result names
-        the job when the call has returned. A call that runs in the background has only been
-        accepted so far; then the job is the newest unbound one with the name given in the call.
+    def _unbound_named(self, parent: str, name: str, since: float) -> str | None:
+        """The newest job called `name`, created since `since` (epoch seconds), that no host hook has
+        bound yet and that may be `parent`'s. A job whose start request named another conversation
+        is that one's, not a candidate.
         """
-        job_ids = list(dict.fromkeys(self.job_in_text.findall(result)))
-        deadline = time.monotonic() + float(os.environ.get(f"{self.prefix}_ADOPT_WAIT", "4"))
-        while not job_ids and isinstance(name, str) and name:
-            unbound = []
-            for job in self.Job.all_jobs():
-                try:
-                    record = job.read()
-                except StoreError:
-                    continue
-                if record.get("name") == name and str(record.get("parent") or "").startswith(PLACEHOLDER_PARENT):
-                    unbound.append((str(record.get("created") or ""), job.id))
-            if unbound:
-                job_ids = [max(unbound)[1]]
-            elif time.monotonic() >= deadline:
-                break
-            else:
-                time.sleep(0.2)
+        since_text = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))  # job records keep seconds
+        found = []
+        for job in self.Job.all_jobs():
+            try:
+                record = job.read()
+            except StoreError:
+                continue
+            if record.get("name") != name or not unbound(record) or str(record.get("created") or "") < since_text:
+                continue
+            if record.get("parent_provisional") == CALLER_REPORTED and record.get("parent") != parent:
+                continue
+            found.append((str(record.get("created") or ""), job.id))
+        return max(found)[1] if found else None
+
+    def _bind(self, job_ids: list[str], parent: str, host: str) -> None:
         for job_id in job_ids:
             try:
                 self.api.adopt(job_id, parent, host)
             except ApiError:
+                pass  # It belongs to a parent that was sure already.
+
+    def _adopt(self, parent: str, result: str, name: object, host: str, *, wait: float = 0.0,
+               remember: bool = False) -> None:
+        """Bind the job a start call created to the conversation that made the call.
+
+        The result names the job when the call has returned, even when it failed after creating
+        it. A call that runs in the background has only been accepted so far; then the job is the
+        newest unbound one with the name given in the call, once it exists. If it does not exist
+        within `wait` seconds and the call is still `remember`ed as pending, it is settled at a
+        later hook event.
+        """
+        job_ids = list(dict.fromkeys(self.job_in_text.findall(result)))
+        if job_ids or not isinstance(name, str) or not name:
+            self._bind(job_ids, parent, host)
+            return
+        deadline = time.monotonic() + wait
+        while True:
+            # A job of this call was created moments ago; an older one of the same name is not it.
+            job_id = self._unbound_named(parent, name, time.time() - CLAIM_TTL)
+            if job_id:
+                self._bind([job_id], parent, host)
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if remember:
+            try:
+                self.Job.add_claim(parent, name, host)
+            except (OSError, StoreError):
                 pass
+
+    def _settle_claims(self, parent: str) -> None:
+        """Bind the jobs of earlier start calls of this parent that have appeared since."""
+        claims = self.Job.claims(parent)
+        if not claims:
+            return
+        settled = []
+        for claim in claims:
+            at = float(claim.get("at") or 0)
+            if time.time() - at > CLAIM_TTL:
+                settled.append(claim)
+                continue
+            # Only a job created after the call was made.
+            job_id = self._unbound_named(parent, str(claim.get("name")), at - 1)
+            if job_id:
+                self._bind([job_id], parent, str(claim.get("host") or ""))
+                settled.append(claim)
+        if settled:
+            self.Job.drop_claims(parent, settled)
 
     # -- Claude Code -------------------------------------------------------------------------
 
@@ -159,9 +209,12 @@ class HostPush:
         parent = payload.get("session_id")
         if not isinstance(parent, str) or not parent:
             return None
+        self._settle_claims(parent)
         if event == "PostToolUse" and self.start_tool in str(payload.get("tool_name") or ""):
             response = payload.get("tool_response")
             text = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)
+            # Codex returns from the call only when the server has answered, and the answer names
+            # the job whenever one was created, even when starting it failed.
             self._adopt(parent, text or "", None, "codex")
         if event in ("PostToolUse", "UserPromptSubmit"):
             text, _ = self._message(parent)
@@ -187,12 +240,14 @@ class HostPush:
         parent = payload.get("conversationId")
         if not isinstance(parent, str) or not parent:
             return {}
+        self._settle_claims(parent)
         if event == "PostToolUse":
             call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
             arguments = call.get("args") if isinstance(call.get("args"), dict) else {}
             # Eager MCP tools are called as mcp_<server>_<tool>; lazy ones through call_mcp_tool.
             tool = f"{call.get('name')} {arguments.get('ToolName')}"
-            if self.start_tool in tool and not payload.get("error"):
+            if self.start_tool in tool:
+                # Also a call that failed: it may have created its job before failing.
                 inner = arguments.get("Arguments", arguments)
                 if isinstance(inner, str):
                     try:
@@ -200,7 +255,10 @@ class HostPush:
                     except ValueError:
                         inner = {}
                 name = inner.get("name") if isinstance(inner, dict) else None
-                self._adopt(parent, str(payload.get("result") or ""), name, "agy")
+                result = f"{payload.get('result') or ''}\n{payload.get('error') or ''}"
+                # A call that failed without naming a job created none: nothing to wait for.
+                self._adopt(parent, result, name, "agy", remember=not payload.get("error"),
+                            wait=float(os.environ.get(f"{self.prefix}_ADOPT_WAIT", "4")))
             return {}
         if event == "PreInvocation":
             text, _ = self._message(parent)

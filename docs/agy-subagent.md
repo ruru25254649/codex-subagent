@@ -23,7 +23,7 @@ host (`agy-subagent@subagents` in Claude Code and in Codex; trust its hooks in C
 The plugin contains no code of its own: a skill that teaches the agent the interface, hooks that
 deliver pushes, and (Codex) the MCP server entry. It calls the `agy-subagent` on PATH.
 
-On Codex, mind three things the plugin's MCP entry settles:
+On Codex, mind what the plugin's MCP entry settles:
 
 - `default_tools_approval_mode = "approve"`: Codex runs the `agy_*` tools without asking. Without
   it, a Codex with `approval_policy = "never"` refuses every call ("MCP tool call requires
@@ -32,6 +32,7 @@ On Codex, mind three things the plugin's MCP entry settles:
   passes the memory variables (`MEM_PROFILE`, `MEM_WORKSPACE`, `MEM_MODE`, `MEM_STATE_DIR`, a
   frozen policy), the `AGY_SUBAGENT_*` ones, `XDG_STATE_HOME` and proxy settings, so `inherit`
   sees the parent's memory and the server uses the hooks' state directory.
+- `mcp --host codex`: the server takes the calling thread from each request (`_meta.threadId`).
 - Codex trusts plugin hooks by content: after updating the plugin, trust its hooks again.
 
 To update an installed plugin: `claude plugin marketplace update subagents` then
@@ -74,6 +75,7 @@ MCP tools (`agy-subagent mcp`, used by the Codex plugin).
 | `--mode auto\|plan\|accept-edits\|default` | agy's execution mode: `auto` approves edits and safe commands and asks before irreversible actions | `auto` |
 | `--approvals decline\|ask` | what to do when agy asks for permission | `decline`; `ask` pushes the request to the parent |
 | `--cwd`, `--name`, `--instructions` | working directory, label, extra instructions (appended to agy's system prompt) | |
+| `--meta KEY=VALUE` (repeatable; MCP: a `meta` object) | your own labels for the job, kept and shown as given (see [The job record](#the-job-record)) | none |
 | `--linger S`, `--turn-timeout S` | how long an idle job keeps its agy process (about 250 MB); interrupt a long turn | 300 s (resuming takes about 2 s); no limit |
 
 ```console
@@ -146,9 +148,21 @@ working or ends its turn; it is never asked to wait, poll, or leave a listener r
 Each push is delivered exactly once, by whichever path gets there first. `wait` (`agy_wait`)
 still exists for scripts and for hosts without the plugin.
 
-Jobs know their parent: the CLI reads `CLAUDE_CODE_SESSION_ID` from Claude Code (or
-`--parent`); the Codex `PostToolUse` hook binds a job started through MCP to the calling
-session. A job is addressed by its ID or by the `--name` it was given.
+Jobs know their parent. The CLI takes `--parent`, else the host's session variable
+(`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server
+takes, in this order: `AGY_SUBAGENT_PARENT`; the conversation the request names in its `_meta` (Codex
+sends `threadId`); the session variable of the host given with `mcp --host`, from its own
+environment (another host's variable, inherited from further up, is ignored); else a placeholder
+`mcp-<pid>-<hex>`. All but the first are provisional, marked `parent_provisional` (`call`,
+`environment` or `placeholder`) in the job record, until the host's `PostToolUse` hook sees the
+start call and binds the job to the calling conversation. The hook replaces a provisional parent
+and never one that is not. Updates reach a provisional parent before that only when the request
+named it.
+
+The hook binds a start call that failed after creating its job, too. A start call whose job does
+not exist yet when the hook runs (agy runs the call in the background; the server may still be
+preparing memory) is remembered for ten minutes and bound at that conversation's next hook event.
+A job is addressed by its ID or by the `--name` it was given.
 
 ## How a job runs
 
@@ -166,6 +180,27 @@ session. A job is addressed by its ID or by the `--name` it was given.
   depends on a long-lived connection.
 - After `--linger` seconds without a turn the worker exits. The conversation remains in agy;
   the next `send` starts a worker that resumes it (`session/resume`).
+
+## The job record
+
+`<state>/jobs/<job>/job.json` holds what `status --json` and `list --json` show. Two of its
+fields are for tools outside the parent, such as a monitor that draws the tree of agents:
+
+- `meta`: the caller's own labels, from `--meta KEY=VALUE` (repeatable) or the MCP `meta`
+  object. A flat object of strings (at most 64 keys, 4096 characters each), kept and returned
+  as given; nothing here interprets a key.
+- `live`: a summary updated with every event, so a monitor need not read `events.jsonl`.
+
+| `live` field | What |
+|---|---|
+| `last_event_at` | time of the latest event (UTC, ISO 8601) |
+| `last_event` | its type and what it is about, one line of at most 100 characters |
+| `last_edge` | the same for the latest event between parent and subagent: `created`, `send`, `notify` or `turn_completed` |
+| `compacts` | context compactions so far |
+| `tool_calls` | `command` and `tool` events so far |
+
+A `live` change does not move `updated`, which tracks the job's own state. A job from an older
+version gets `live` from its whole journal at its next event.
 
 State lives in `$AGY_SUBAGENT_STATE` (default `~/.local/state/agy-subagent`).
 `AGY_SUBAGENT_AGY_BIN` selects the agy executable and `AGY_SUBAGENT_MEM_BIN` the `mem` CLI

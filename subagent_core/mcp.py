@@ -4,8 +4,13 @@ Tools mirror the CLI commands, named `<prefix>_<operation>`. A tool call that wa
 own thread, so the server keeps answering while `<prefix>_wait` (or, under `--listen`, a start or
 send) blocks.
 
-Jobs start under a placeholder parent; the host's `PostToolUse` hook binds each to the calling
-conversation, which only the hook can see.
+Who called is not always known here. A job's parent is, in this order: the kind's explicit
+variable (`CODEX_SUBAGENT_PARENT`, ...); the calling conversation the request names in its `_meta`
+(Codex sends `threadId`); the host's own session variable in this server's environment (only the
+host given with `--host`); else a placeholder unique to this server. All but the first are
+provisional (`parent_provisional` in the job record): the host's `PostToolUse` hook, which sees the
+call, confirms or replaces them. Only an explicit or a request-named parent has its updates
+delivered by the hooks before that.
 
 A host that runs tool calls in the background (agy, `background: always`) starts the server with
 `--listen`: the start and send calls then stay open until the subagent reports, and the
@@ -26,7 +31,7 @@ from types import ModuleType
 
 from . import fmt
 from .api import DECISIONS, ApiError
-from .store import PLACEHOLDER_PARENT
+from .store import CALLER_GUESSED, CALLER_REPORTED, CALLER_UNKNOWN, PLACEHOLDER_PARENT
 
 WAIT_DEFAULT = 45.0
 WAIT_MAX = 3600.0
@@ -35,6 +40,23 @@ LISTEN_MAX = 86000.0
 
 def schema(properties: dict, required: tuple[str, ...] = ()) -> dict:
     return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+
+def caller_in(request_meta: object) -> str | None:
+    """The conversation an MCP request says it comes from (`params._meta`), if it says so.
+
+    Codex 0.174 sends `threadId` and `sessionId`, and `x-codex-turn-metadata.thread_id`.
+    """
+    if not isinstance(request_meta, dict):
+        return None
+    turn = request_meta.get("x-codex-turn-metadata")
+    candidates = [request_meta.get(key) for key in ("threadId", "sessionId", "conversationId")]
+    if isinstance(turn, dict):
+        candidates += [turn.get("thread_id"), turn.get("session_id")]
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 class McpServer:
@@ -49,6 +71,9 @@ class McpServer:
     VERSION = ""
     api: ModuleType       # the kind's api module
     fmt: ModuleType       # the kind's fmt module
+    # What the agent of a host that has subagents of its own should know about choosing between
+    # them and these, by host (`mcp --host`): added to the instructions and the start tool.
+    HOST_NOTES: dict[str, str] = {}
 
     # -- what only a kind has ----------------------------------------------------------------
 
@@ -69,8 +94,9 @@ class McpServer:
         """Tools only this kind has (models, ...)."""
         return []
 
-    def start_job(self, a: dict) -> dict:
-        """Call the kind's `api.start` with the shared and its own parameters."""
+    def start_job(self, a: dict, launch: dict) -> dict:
+        """Call the kind's `api.start` with the shared and its own parameters, and `launch`
+        (parent, parent_provisional, host, meta) as keyword arguments."""
         raise NotImplementedError
 
     def call_own(self, name: str, a: dict) -> str | None:
@@ -158,6 +184,9 @@ class McpServer:
                         f"(answer with {p}_answer).")},
                     "instructions": {"type": "string", "description": "Extra instructions for the subagent."},
                     "turn_timeout": {"type": "number", "description": "Interrupt a turn after this many seconds. Default: no limit."},
+                    "meta": {"type": "object", "description": (
+                        "Your own labels for the job, an object of string values (e.g. {\"ticket\": \"T-12\"}). "
+                        "Kept with the job and shown by status as given; the subagent never sees them.")},
                 }, ("prompt", "memory", "name")),
             },
             {
@@ -244,27 +273,55 @@ class McpServer:
 
     # -- one connection -------------------------------------------------------------------------
 
-    def __init__(self, listen: bool = False) -> None:
+    def __init__(self, listen: bool = False, host: str | None = None) -> None:
         # Listen mode is for a host that runs these tool calls as background tasks and wakes the
         # agent when one completes (agy, `background: always`): starting or messaging a subagent is
         # then also the call that brings back its next update, so nothing else has to wait for it.
         self.listen = listen
-        self.parent = os.environ.get(self.PARENT_ENV) or f"{PLACEHOLDER_PARENT}{os.getpid()}-{secrets.token_hex(3)}"
+        self.host = host
+        explicit = (os.environ.get(self.PARENT_ENV) or "").strip()
+        detected, _ = (None, None) if explicit else self.api.detect_parent(host)
+        if explicit:
+            self.parent, self.parent_provisional = explicit, None
+        elif detected:
+            self.parent, self.parent_provisional = detected, CALLER_GUESSED
+        else:
+            self.parent = f"{PLACEHOLDER_PARENT}{os.getpid()}-{secrets.token_hex(3)}"
+            self.parent_provisional = CALLER_UNKNOWN
         self.started: list[str] = []
         self._out = threading.Lock()
+
+    def host_note(self) -> str:
+        return self.HOST_NOTES.get(self.host or "", "")
+
+    def listed_tools(self) -> list[dict]:
+        tools = self.tools(self.listen)
+        note = self.host_note()
+        for tool in tools:
+            if note and tool["name"] == f"{self.PREFIX}_start":
+                tool["description"] += " " + note
+        return tools
 
     def write(self, message: dict) -> None:
         with self._out:
             sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
-    def call(self, name: str, a: dict) -> str:
+    def launch(self, a: dict, request_meta: object = None) -> dict:
+        """Who a start call comes from, as `api.start` keywords, with the caller's `meta`."""
+        parent, provisional = self.parent, self.parent_provisional
+        named = caller_in(request_meta)
+        if provisional and named:
+            parent, provisional = named, CALLER_REPORTED
+        return {"parent": parent, "parent_provisional": provisional, "host": self.host or "mcp", "meta": a.get("meta")}
+
+    def call(self, name: str, a: dict, request_meta: object = None) -> str:
         api, p = self.api, self.PREFIX
         if a.get("job"):
             a = dict(a, job=api.resolve(a["job"], self.started))
         operation = name[len(p) + 1:] if name.startswith(p + "_") else ""
         if operation == "start":
-            view = self.start_job(a)
+            view = self.start_job(a, self.launch(a, request_meta))
             self.started.append(str(view["job"]))
             if self.listen:
                 return self.heard(str(view["job"]), fmt.job_text(view))
@@ -338,7 +395,7 @@ class McpServer:
     def handle_call(self, request_id: object, params: dict) -> None:
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         try:
-            text, failed = self.call(str(params.get("name")), arguments), False
+            text, failed = self.call(str(params.get("name")), arguments, params.get("_meta")), False
         except ApiError as exc:
             text, failed = f"error: {exc}", True
         except KeyError as exc:
@@ -368,12 +425,12 @@ class McpServer:
                     "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": self.NAME, "version": self.VERSION},
-                    "instructions": self.instructions(self.listen),
+                    "instructions": "\n\n".join(filter(None, [self.instructions(self.listen), self.host_note()])),
                 }})
             elif method == "ping":
                 self.write({"jsonrpc": "2.0", "id": request_id, "result": {}})
             elif method == "tools/list":
-                self.write({"jsonrpc": "2.0", "id": request_id, "result": {"tools": self.tools(self.listen)}})
+                self.write({"jsonrpc": "2.0", "id": request_id, "result": {"tools": self.listed_tools()}})
             elif method == "tools/call":
                 threading.Thread(target=self.handle_call, args=(request_id, params), daemon=True).start()
             else:

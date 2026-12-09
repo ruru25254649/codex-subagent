@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import subprocess
 
-from subagent_core.api import Api, ApiError
+from subagent_core.api import Api, ApiError, check_meta
 
 from . import memory
 from .acp import AcpError, agy_executable
@@ -46,10 +46,12 @@ class AgyApi(Api):
         memory_mode: str | None = None, approvals: str = "decline", instructions: str | None = None,
         name: str | None = None, parent: str | None = None, host: str | None = None, linger: float = 300,
         turn_timeout: float = 0, push_commentary: bool = False, ready_timeout: float = 60,
+        meta: dict | None = None, parent_provisional: str | None = None,
     ) -> dict[str, object]:
         """Start an agy subagent on a task. Returns at once; the work continues in the background."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise ApiError("prompt is empty")
+        meta = check_meta(meta)
         directory = self._cwd(cwd)
         try:
             agy_bin = agy_executable()
@@ -70,7 +72,7 @@ class AgyApi(Api):
             "push_commentary": bool(push_commentary),
         }
         return self._launch(prompt, spec, name=name, parent=parent, host=host, ready_timeout=ready_timeout,
-                            starting="memory preparation or agy startup")
+                            starting="memory preparation or agy startup", parent_provisional=parent_provisional, meta=meta)
 
     def check_send(self, record: dict, model: str | None, effort: str | None) -> None:
         """Refuse a model or thinking level the job's agy session does not offer, before it is queued."""

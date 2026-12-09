@@ -24,6 +24,42 @@ class ApiError(Exception):
     pass
 
 
+META_ENTRIES = 64
+META_TEXT = 4096
+
+
+def check_meta(meta: object) -> dict[str, str]:
+    """The caller's labels for a job: a flat object of strings, kept as given and never interpreted.
+
+    They are written with the job record on every event, so their size is bounded.
+    """
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise ApiError("meta must be an object of string values")
+    if len(meta) > META_ENTRIES:
+        raise ApiError(f"meta has {len(meta)} keys; at most {META_ENTRIES}")
+    for key, value in meta.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ApiError(f"meta keys must be non-empty strings, got {key!r}")
+        if not isinstance(value, str):
+            raise ApiError(f"meta values must be strings; {key!r} is {type(value).__name__}")
+        if len(key) > META_TEXT or len(value) > META_TEXT:
+            raise ApiError(f"meta {key[:40]!r} is longer than {META_TEXT} characters")
+    return dict(meta)
+
+
+def meta_pairs(pairs: list[str] | None) -> dict[str, str]:
+    """`KEY=VALUE` arguments as meta; the value is taken as text, the last of a repeated key wins."""
+    meta: dict[str, str] = {}
+    for pair in pairs or []:
+        key, separator, value = pair.partition("=")
+        if not separator or not key.strip():
+            raise ApiError(f"--meta needs KEY=VALUE, got {pair!r}")
+        meta[key.strip()] = value
+    return check_meta(meta)
+
+
 class Api:
     Job: type[Job] = Job
     TITLE = "subagent"            # how the parent is told about it: "Codex", "agy"
@@ -44,12 +80,18 @@ class Api:
 
     # -- who is asking ---------------------------------------------------------------
 
-    def detect_parent(self) -> tuple[str | None, str | None]:
-        """The calling agent's identity, from what its host exports to commands it runs."""
-        for name, host in ((self.PARENT_ENV, os.environ.get(self.HOST_ENV)), *self.HOST_SESSIONS):
+    def detect_parent(self, host: str | None = None) -> tuple[str | None, str | None]:
+        """The calling agent's identity, from what its host exports to commands it runs.
+
+        With `host`, only that host's own variable counts after the explicit one: a process the host
+        started may have inherited another host's variable from further up (agy run from Claude
+        Code's shell has Claude's session ID), and that would name the wrong agent.
+        """
+        sessions = [entry for entry in self.HOST_SESSIONS if host is None or entry[1] == host]
+        for name, found in ((self.PARENT_ENV, os.environ.get(self.HOST_ENV)), *sessions):
             value = os.environ.get(name) if name else None
             if value and value.strip():
-                return value.strip(), host
+                return value.strip(), found
         return None, None
 
     def resolve(self, reference: object, among: list[str] | None = None) -> str:
@@ -126,6 +168,11 @@ class Api:
         for key in ("title", "effective", "usage", "last", "error"):
             if record.get(key):
                 view[key] = record[key]
+        if record.get("parent_provisional"):
+            view["parent_provisional"] = record["parent_provisional"]
+        view["meta"] = record.get("meta") or {}
+        if isinstance(record.get("live"), dict):
+            view["live"] = record["live"]
         view["undelivered_pushes"] = len(job.pending_pushes())
         return view
 
@@ -168,6 +215,8 @@ class Api:
             return f"ran without its workspace memory (profile {event.get('profile')}): {event.get('message')}"
         if kind == "message":
             return f"says: {event.get('text')}"
+        if kind == "send":
+            return f"was sent ({event.get('delivery')}): {event.get('prompt')}"
         return f"{kind}: " + ", ".join(f"{k}={v}" for k, v in event.items() if k not in ("seq", "at", "type", "push"))
 
     def render_pushes(self, pushes: list[dict]) -> str:
@@ -221,14 +270,22 @@ class Api:
             raise ApiError(str(exc)) from exc
 
     def _launch(self, prompt: str, spec: dict, *, name: str | None, parent: str | None, host: str | None,
-                ready_timeout: float, starting: str) -> dict[str, object]:
-        """Create the job for a checked `spec`, queue its first prompt and start its worker."""
+                ready_timeout: float, starting: str, parent_provisional: str | None = None,
+                meta: dict | None = None) -> dict[str, object]:
+        """Create the job for a checked `spec`, queue its first prompt and start its worker.
+
+        `parent_provisional` says how a parent no host hook has confirmed yet was found (see the
+        store); `meta` is the caller's own labels, kept and shown as they are.
+        """
         if parent is None:
             parent, detected = self.detect_parent()
             host = host or detected
+        record: dict[str, object] = {"name": name, "parent": parent, "host": host, "status": "starting",
+                                     "spec": spec, "turns": 0, "meta": meta or {}}
+        if parent_provisional:
+            record["parent_provisional"] = parent_provisional
         self.Job.prune()
-        job = self.Job.create({"name": name, "parent": parent, "host": host, "status": "starting", "spec": spec,
-                               "turns": 0})
+        job = self.Job.create(record)
         job.append_event("created", prompt=prompt[:2000])
         job.enqueue("turn", prompt=prompt)
         self._spawn(job)
@@ -254,11 +311,13 @@ class Api:
         if status not in ACTIVE_STATUSES and not record.get(self.CONVERSATION):
             raise ApiError(f"job {job.id} has no {self.CONVERSATION_NAME} to continue ({status}: {record.get('error')})")
         self.check_send(record, model, effort)
-        job.enqueue("turn", prompt=prompt, queue=bool(queue), model=model, effort=effort)
         if status == "running":
             delivery = "queued after the running turn" if queue else f"{self.JOINS} the running turn"
         else:
             delivery = "started a new turn"
+        # Journalled before the worker can act on it, so the journal shows the message first.
+        job.append_event("send", prompt=prompt[:2000], delivery=delivery, queue=bool(queue))
+        job.enqueue("turn", prompt=prompt, queue=bool(queue), model=model, effort=effort)
         # A worker may be leaving (idle too long) just as the message arrives: make sure one takes it.
         deadline = time.monotonic() + 25  # A leaving worker holds its lock until its process has shut down.
         while job.has_commands() and time.monotonic() < deadline:

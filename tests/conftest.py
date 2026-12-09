@@ -34,7 +34,7 @@ def codex(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_MEM_PROFILES", "code-review,ops")
     monkeypatch.setenv("FAKE_MEM_LOG", str(tmp_path / "mem-calls.jsonl"))
     for name in ("CODEX_HOME", "CODEX_SUBAGENT_PARENT", "CODEX_SUBAGENT_HOST", "CLAUDE_CODE_SESSION_ID",
-                 "ANTIGRAVITY_CONVERSATION_ID", "XDG_STATE_HOME", "FAKE_CODEX_REPORT_HOME",
+                 "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "XDG_STATE_HOME", "FAKE_CODEX_REPORT_HOME",
                  "FAKE_CODEX_USER_INSTRUCTIONS", "FAKE_CODEX_MEM_HOOKS", "FAKE_CODEX_MEM_INJECT"):
         monkeypatch.delenv(name, raising=False)
     for name in list(os.environ):

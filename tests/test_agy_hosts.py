@@ -165,7 +165,7 @@ def test_plugin_manifests_are_consistent():
     for key in ("hooks", "mcpServers", "skills"):
         assert (PLUGIN / codex[key]).exists(), key
     server = json.loads((PLUGIN / codex["mcpServers"]).read_text())["mcpServers"]["agy-subagent"]
-    assert server["command"] == "agy-subagent" and server["args"] == ["mcp"]
+    assert server["command"] == "agy-subagent" and server["args"] == ["mcp", "--host", "codex"]
     # Codex refuses unapproved MCP calls under approval_policy=never, and passes few variables.
     assert server["default_tools_approval_mode"] == "approve"
     assert {"MEM_PROFILE", "MEM_WORKSPACE", "MEM_MODE", "MEM_STATE_DIR", "MEM_FROZEN_MANIFEST",

@@ -19,6 +19,13 @@ class CodexMcp(McpServer):
     VERSION = __version__
     api = api
     fmt = fmt
+    HOST_NOTES = {"codex": (
+        "You also have your own spawn_agent; it is the default for a subtask: it starts at once, can take "
+        "your conversation along (fork_turns) and, if you were started by mcodex, offers a mem-* agent type "
+        "per memory profile. Use codex_start only when the subagent needs what spawn_agent cannot give: "
+        "another Codex home (account), its own auto-compact limit, sandbox or approval policy, or a memory "
+        "profile you have no mem-* agent type for."
+    )}
 
     @classmethod
     def start_properties(cls) -> dict:
@@ -45,14 +52,14 @@ class CodexMcp(McpServer):
              "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
         ]
 
-    def start_job(self, a: dict) -> dict:
+    def start_job(self, a: dict, launch: dict) -> dict:
         return api.start(
             a["prompt"], memory_choice=a.get("memory"), cwd=a.get("cwd"), home=a.get("home"), model=a.get("model"),
             effort=a.get("effort"), memory_workspace=a.get("memory_workspace"), memory_mode=a.get("memory_mode"),
             compact_limit=a.get("compact_limit"), sandbox=a.get("sandbox"), approval_policy=a.get("approval_policy"),
             approvals=a.get("approvals") or "decline", developer_instructions=a.get("instructions"),
             config=a.get("config"), service_tier=a.get("service_tier"), name=a.get("name"),
-            turn_timeout=float(a.get("turn_timeout") or 0), parent=self.parent, host="mcp",
+            turn_timeout=float(a.get("turn_timeout") or 0), **launch,
         )
 
     def call_own(self, name: str, a: dict) -> str | None:
@@ -70,5 +77,5 @@ LISTEN_DESCRIPTIONS = CodexMcp.listen_descriptions()
 LISTEN_JOB = CodexMcp.listen_job()
 
 
-def serve(listen: bool = False) -> int:
-    return CodexMcp(listen).serve()
+def serve(listen: bool = False, host: str | None = None) -> int:
+    return CodexMcp(listen, host).serve()

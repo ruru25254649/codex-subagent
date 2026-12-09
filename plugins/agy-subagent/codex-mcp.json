@@ -3,7 +3,9 @@
     "agy-subagent": {
       "command": "agy-subagent",
       "args": [
-        "mcp"
+        "mcp",
+        "--host",
+        "codex"
       ],
       "env_vars": [
         "MEM_PROFILE",

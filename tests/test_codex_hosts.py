@@ -211,8 +211,9 @@ class McpClient:
             if message.get("id") == self.next:
                 return message
 
-    def tool(self, tool_name: str, /, **arguments) -> tuple[str, bool]:
-        result = self.request("tools/call", {"name": tool_name, "arguments": arguments})["result"]
+    def tool(self, tool_name: str, /, _meta: dict | None = None, **arguments) -> tuple[str, bool]:
+        params = {"name": tool_name, "arguments": arguments, **({"_meta": _meta} if _meta else {})}
+        result = self.request("tools/call", params)["result"]
         return result["content"][0]["text"], result["isError"]
 
     def close(self):
@@ -458,3 +459,240 @@ def test_memory_profiles_lists_the_choices(codex, monkeypatch):
     monkeypatch.setenv("CODEX_SUBAGENT_MEM_BIN", "/no/such/mem")
     with pytest.raises(api.ApiError, match="mem profiles"):
         api.memory_profiles()
+
+
+# -- who the parent is ------------------------------------------------------------------------
+
+CODEX_META = {"threadId": "thread-A", "sessionId": "thread-A", "x-codex-turn-metadata": {"thread_id": "thread-A"}}
+
+
+def test_mcp_takes_the_parent_the_request_names_and_the_hook_confirms_it(codex, monkeypatch, capsys):
+    client = McpClient("--host", "codex")
+    try:
+        client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        text, failed = client.tool("codex_start", _meta=CODEX_META, prompt="NOTIFY:found it", memory="none", name="named")
+        assert not failed
+        job_id = text.split()[0]
+    finally:
+        client.close()
+    record = store.Job(job_id).read()
+    assert (record["parent"], record["parent_provisional"], record["host"]) == ("thread-A", "call", "codex")
+    codex.settle(job_id)
+    # Delivered to that thread before any hook has bound the job: the request named it.
+    output = hook(monkeypatch, capsys, "codex", "UserPromptSubmit", {"session_id": "thread-A"})
+    assert "reports progress: found it" in output["hookSpecificOutput"]["additionalContext"]
+    payload = {"session_id": "thread-A", "tool_name": "mcp__codex-subagent__codex_start", "tool_response": text}
+    hook(monkeypatch, capsys, "codex", "PostToolUse", payload)
+    record = store.Job(job_id).read()
+    assert record["parent"] == "thread-A" and "parent_provisional" not in record
+    assert "parent_provisional" not in api.status(job_id)
+
+
+@pytest.mark.parametrize("host,variable,expected", [
+    ("agy", "CLAUDE_CODE_SESSION_ID", None),           # another host's variable, inherited: ignored
+    ("agy", "ANTIGRAVITY_CONVERSATION_ID", "conv-7"),  # the host's own: a provisional parent
+    (None, "CLAUDE_CODE_SESSION_ID", "conv-7"),        # host not given: any host's variable
+])
+def test_mcp_guesses_the_parent_only_from_its_hosts_variable(codex, monkeypatch, host, variable, expected):
+    monkeypatch.setenv(variable, "conv-7")
+    client = McpClient(*(["--host", host] if host else []))
+    try:
+        client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        job_id = client.tool("codex_start", prompt="x", memory="none", name="guess")[0].split()[0]
+    finally:
+        client.close()
+    record = store.Job(job_id).read()
+    if expected is None:
+        assert record["parent"].startswith("mcp-") and record["parent_provisional"] == "placeholder"
+    else:
+        assert record["parent"] == expected and record["parent_provisional"] == "environment"
+    # A guess is kept for the record, but its updates wait for a hook to confirm it.
+    assert not store.has_jobs("conv-7")
+
+
+def test_an_explicit_parent_is_sure_and_never_replaced(codex):
+    sure = api.start("x", memory_choice="none", parent="session-1")
+    with pytest.raises(api.ApiError):
+        api.adopt(sure["job"], "session-2")
+    guessed = api.start("x", memory_choice="none", parent="conv-x", host="mcp", parent_provisional="environment")
+    assert not store.has_jobs("conv-x")
+    view = api.adopt(guessed["job"], "conv-y", "agy")
+    assert view["parent"] == "conv-y" and "parent_provisional" not in view
+    assert [job.id for job in store.jobs_of("conv-y")] == [guessed["job"]]
+
+
+def test_agy_hook_binds_a_start_that_failed_after_creating_its_job(codex, monkeypatch, capsys):
+    view = api.start("x", memory_choice="none", parent="mcp-5-eee", host="mcp", name="broken")
+    conversation = "11111111-2222-3333-4444-000000000001"
+    payload = {"conversationId": conversation, "error": f"error: job {view['job']} could not start: boom",
+               "toolCall": {"name": "mcp_codex-subagent_codex_codex_start", "args": {"name": "broken"}}}
+    assert hook(monkeypatch, capsys, "agy", "PostToolUse", payload) == {}
+    assert api.status(view["job"])["parent"] == conversation
+
+
+def test_agy_hook_remembers_a_start_whose_job_comes_later(codex, monkeypatch, capsys):
+    monkeypatch.setenv("CODEX_SUBAGENT_ADOPT_WAIT", "0")
+    conversation = "11111111-2222-3333-4444-000000000002"
+    call = {"name": "mcp_codex-subagent_codex_codex_start", "args": {"prompt": "x", "name": "late"}}
+    backgrounded = {"conversationId": conversation, "toolCall": call, "result": "Tool call was moved to the background."}
+    assert hook(monkeypatch, capsys, "agy", "PostToolUse", backgrounded) == {}
+    assert [claim["name"] for claim in store.Job.claims(conversation)] == ["late"]
+    # A call that failed without creating a job leaves nothing to settle.
+    failed = {"conversationId": conversation, "toolCall": dict(call, args={"name": "never"}), "error": "error: bad home"}
+    assert hook(monkeypatch, capsys, "agy", "PostToolUse", failed) == {}
+    assert [claim["name"] for claim in store.Job.claims(conversation)] == ["late"]
+    view = api.start("x", memory_choice="none", parent="mcp-6-fff", host="mcp", name="late")
+    hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation})
+    assert api.status(view["job"])["parent"] == conversation
+    assert store.Job.claims(conversation) == []
+
+
+def test_name_matching_leaves_a_job_the_request_gave_to_another_conversation(codex, monkeypatch, capsys):
+    monkeypatch.setenv("CODEX_SUBAGENT_ADOPT_WAIT", "0")
+    theirs = api.start("x", memory_choice="none", parent="thread-B", host="codex", name="twin", parent_provisional="call")
+    call = {"name": "mcp_codex-subagent_codex_codex_start", "args": {"name": "twin"}}
+    hook(monkeypatch, capsys, "agy", "PostToolUse", {"conversationId": "conv-z", "toolCall": call, "result": "moved"})
+    assert api.status(theirs["job"])["parent"] == "thread-B"
+
+
+def test_name_matching_leaves_an_old_unbound_job_of_the_same_name(codex, monkeypatch, capsys):
+    monkeypatch.setenv("CODEX_SUBAGENT_ADOPT_WAIT", "0")
+    old = api.start("x", memory_choice="none", parent="mcp-2-bbb", host="mcp", name="reviewer")
+    job = store.Job(old["job"])
+    record = job.read()
+    record["created"] = "2026-01-01T00:00:00Z"
+    store._write_json(job.dir / "job.json", record)
+    call = {"name": "mcp_codex-subagent_codex_codex_start", "args": {"name": "reviewer"}}
+    payload = {"conversationId": "conv-new", "toolCall": call, "error": "error: home missing does not exist"}
+    hook(monkeypatch, capsys, "agy", "PostToolUse", payload)
+    assert api.status(old["job"])["parent"] == "mcp-2-bbb"
+
+
+# -- meta and live ------------------------------------------------------------------------------
+
+
+def test_meta_is_kept_and_shown_as_given(codex):
+    view = api.start("x", memory_choice="none", parent="p-meta", meta={"ticket": "T-12", "empty": ""})
+    assert view["meta"] == {"ticket": "T-12", "empty": ""}
+    assert store.Job(view["job"]).read()["meta"] == {"ticket": "T-12", "empty": ""}
+    assert api.list_jobs("p-meta")["jobs"][0]["meta"] == {"ticket": "T-12", "empty": ""}
+    assert "meta: ticket=T-12, empty=" in fmt.job_text(api.status(view["job"]))
+    assert api.start("x", memory_choice="none", parent="p-meta")["meta"] == {}
+    for bad in ({"nested": {"a": "b"}}, {"n": 1}, ["a"], {"": "x"}):
+        with pytest.raises(api.ApiError):
+            api.start("x", memory_choice="none", parent="p-meta", meta=bad)
+
+
+def test_cli_and_mcp_take_meta(codex):
+    done = subprocess.run([str(CLI), "start", "x", "--memory", "none", "--parent", "p-cli", "--json",
+                           "--meta", "ticket=T-1", "--meta", "query=a=b", "--meta", "ticket=T-2"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["meta"] == {"ticket": "T-2", "query": "a=b"}
+    done = subprocess.run([str(CLI), "start", "x", "--memory", "none", "--meta", "novalue"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1 and "KEY=VALUE" in done.stderr
+    client = McpClient()
+    try:
+        client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        text, failed = client.tool("codex_start", prompt="x", memory="none", name="labelled", meta={"run": "7"})
+        assert not failed and "meta: run=7" in text
+        assert client.tool("codex_start", prompt="x", memory="none", name="bad", meta={"run": 7})[1] is True
+    finally:
+        client.close()
+
+
+def test_live_follows_the_journal(codex):
+    view = api.start("COMPACT then answer", memory_choice="none", parent="p-live")
+    codex.settle(view["job"])
+    api.send(view["job"], "again " + "word " * 60)
+    codex.settle(view["job"])
+    job = store.Job(view["job"])
+    events = job.events(0)
+    live = job.read()["live"]
+    assert live["last_event_at"] == events[-1]["at"]
+    assert live["last_event"].startswith(events[-1]["type"])
+    assert live["compacts"] == sum(e["type"] == "compacted" for e in events) == 1
+    assert live["tool_calls"] == sum(e["type"] in ("command", "tool") for e in events) == 2
+    assert live["last_edge"].startswith("turn_completed: turn 2 completed: echo: again word")
+    assert all(len(live[key]) <= 100 and "\n" not in live[key] for key in ("last_event", "last_edge"))
+    assert [e["type"] for e in events].count("send") == 1
+    assert api.status(view["job"])["live"] == live
+    assert "was sent (started a new turn): again" in api.describe_event(next(e for e in events if e["type"] == "send"))
+
+
+def test_live_counts_an_older_jobs_journal_once(codex):
+    job = store.Job.create({"name": None, "parent": "p-old", "status": "idle", "spec": {}, "turns": 0})
+    for kind in ("created", "command", "command", "compacted"):
+        job.append_event(kind, prompt="x")
+    record = job.read()
+    record.pop("live")
+    store._write_json(job.dir / "job.json", record)
+    job.append_event("tool", title="read file")
+    live = job.read()["live"]
+    assert (live["tool_calls"], live["compacts"], live["last_edge"]) == (3, 1, "created: x")
+    assert live["last_event"] == "tool: read file"
+
+
+# -- the Codex plugin ---------------------------------------------------------------------------
+
+PLUGIN = REPOSITORY / "plugins/codex-subagent"
+
+
+def codex_hook_command(event: str) -> str:
+    manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
+    return json.loads((PLUGIN / manifest["hooks"]).read_text())["hooks"][event][0]["hooks"][0]["command"]
+
+
+def test_codex_plugin_manifest_is_consistent():
+    claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
+    manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
+    assert manifest["name"] == claude["name"] == "codex-subagent" and manifest["version"] == claude["version"]
+    for key in ("hooks", "mcpServers", "skills"):
+        assert (PLUGIN / manifest[key]).exists(), key
+    server = json.loads((PLUGIN / manifest["mcpServers"]).read_text())["mcpServers"]["codex-subagent"]
+    assert server["command"] == "codex-subagent" and server["args"] == ["mcp", "--host", "codex"]
+    assert server["default_tools_approval_mode"] == "approve" and server["tool_timeout_sec"] > 3600
+    # Codex passes an MCP server few variables: the memory ones, its own home and the job store's.
+    assert {"MEM_PROFILE", "MEM_WORKSPACE", "MEM_MODE", "CODEX_HOME", "CODEX_SUBAGENT_STATE",
+            "XDG_STATE_HOME"} <= set(server["env_vars"])
+    claude_hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
+    codex_hooks = json.loads((PLUGIN / manifest["hooks"]).read_text())["hooks"]
+    assert set(codex_hooks) == set(claude_hooks) == {"PostToolUse", "UserPromptSubmit", "Stop"}
+    assert all("asyncRewake" not in entry["hooks"][0] for entries in codex_hooks.values() for entry in entries)
+    assert codex_hooks["Stop"][0]["hooks"][0]["timeout"] >= 86400
+    assert (PLUGIN / "codex-skills/codex-subagent/SKILL.md").read_text().startswith("---\nname: codex-subagent\n")
+    agy_server = json.loads((REPOSITORY / "plugins/codex-subagent-agy/mcp_config.json").read_text())["mcpServers"]["codex"]
+    assert agy_server["args"] == ["mcp", "--listen", "--host", "agy"]
+
+
+def test_a_codex_host_is_told_when_to_use_its_own_spawn_agent_instead(codex):
+    client = McpClient("--host", "codex")
+    try:
+        hello = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
+        listed = client.request("tools/list")["result"]["tools"]
+    finally:
+        client.close()
+    note = mcp.CodexMcp.HOST_NOTES["codex"]
+    assert hello["instructions"] == mcp.INSTRUCTIONS + "\n\n" + note and "spawn_agent" in note
+    start = {tool["name"]: tool for tool in listed}["codex_start"]
+    assert start["description"].endswith(note)
+    # Only that description differs; other hosts get none of it.
+    assert strip_descriptions(listed) == strip_descriptions(mcp.TOOLS)
+    assert [t for t in listed if t["name"] != "codex_start"] == [t for t in mcp.TOOLS if t["name"] != "codex_start"]
+
+
+def test_codex_plugin_hooks_are_silent_without_jobs_and_deliver_with_them(codex, tmp_path):
+    def run(event: str, environment: dict, payload: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["sh", "-c", codex_hook_command(event)], input=payload, env=environment,
+                              capture_output=True, text=True, timeout=30)
+
+    empty = dict(os.environ, CODEX_SUBAGENT_STATE=str(tmp_path / "empty-state"), CODEX_SUBAGENT_BIN=str(CLI))
+    done = run("Stop", empty, '{"session_id":"x"}')
+    assert (done.returncode, done.stdout) == (0, "")
+    view = api.start("ready", memory_choice="none", parent="session-c")
+    codex.settle(view["job"])
+    missing = dict(os.environ, CODEX_SUBAGENT_BIN="/no/such/codex-subagent")
+    assert run("UserPromptSubmit", missing, '{"session_id":"session-c"}').stdout == ""
+    done = run("UserPromptSubmit", dict(os.environ, CODEX_SUBAGENT_BIN=str(CLI)), '{"session_id":"session-c"}')
+    assert "echo: ready" in json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]

@@ -14,7 +14,7 @@ import sys
 from types import ModuleType
 
 from . import fmt
-from .api import DECISIONS, ApiError
+from .api import DECISIONS, ApiError, meta_pairs
 from .hostpush import HOSTS
 
 
@@ -80,6 +80,8 @@ class Cli:
         start.add_argument("--instructions", help="extra instructions for the subagent")
         start.add_argument("--name", help="a label shown with the job; usable in place of its ID")
         start.add_argument("--parent", help="ID of the agent to push to (default: detected from the host)")
+        start.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                           help="your own label for the job, kept and shown as given; may repeat")
         start.add_argument("--linger", type=float, default=self.LINGER, help=self.LINGER_HELP)
         start.add_argument("--turn-timeout", type=float, default=0, help="interrupt a turn after this many seconds")
         start.add_argument("--push-commentary", action="store_true", help="also push the subagent's interim messages")
@@ -149,6 +151,8 @@ class Cli:
         mcp.add_argument("--listen", action="store_true",
                          help="for hosts that run tool calls in the background: start and send return "
                               "when the subagent reports, not at once")
+        mcp.add_argument("--host", choices=HOSTS,
+                         help="the host that runs this server: only its own session variable may name the caller")
         mcp.set_defaults(json=False)
         return parser
 
@@ -212,7 +216,8 @@ class Cli:
                 memory_workspace=arguments.memory_workspace, memory_mode=arguments.memory_mode,
                 approvals=arguments.approvals, name=arguments.name, parent=arguments.parent,
                 linger=arguments.linger, turn_timeout=arguments.turn_timeout,
-                push_commentary=arguments.push_commentary, **self.start_options(arguments),
+                push_commentary=arguments.push_commentary, meta=meta_pairs(arguments.meta),
+                **self.start_options(arguments),
             )
             if arguments.wait:
                 if not arguments.json:

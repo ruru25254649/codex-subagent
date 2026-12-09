@@ -10,7 +10,7 @@ import os
 import re
 from pathlib import Path
 
-from subagent_core.api import Api, ApiError
+from subagent_core.api import Api, ApiError, check_meta
 
 from . import homes, memory
 from .appserver import AppServer, AppServerError, codex_executable
@@ -99,7 +99,7 @@ class CodexApi(Api):
         approval_policy: str | None = None, approvals: str = "decline", developer_instructions: str | None = None,
         config: dict | None = None, service_tier: str | None = None, name: str | None = None, parent: str | None = None, host: str | None = None,
         linger: float = 900, turn_timeout: float = 0, push_commentary: bool = False, validate_model: bool = True,
-        ready_timeout: float = 45,
+        ready_timeout: float = 45, meta: dict | None = None, parent_provisional: str | None = None,
     ) -> dict[str, object]:
         """Start a Codex subagent on a task. Returns at once; the work continues in the background.
 
@@ -109,6 +109,7 @@ class CodexApi(Api):
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ApiError("prompt is empty")
+        meta = check_meta(meta)
         directory = self._cwd(cwd)
         try:
             home_path = homes.resolve(home)
@@ -135,7 +136,7 @@ class CodexApi(Api):
             "validate_model": bool(validate_model), "service_tier": tier,
         }
         return self._launch(prompt, spec, name=name, parent=parent, host=host, ready_timeout=ready_timeout,
-                            starting="memory preparation or Codex startup")
+                            starting="memory preparation or Codex startup", parent_provisional=parent_provisional, meta=meta)
 
     @staticmethod
     def list_homes() -> dict[str, object]:

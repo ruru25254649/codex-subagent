@@ -1,3 +1,3 @@
 """Run Codex as a subagent of another coding agent, through `codex app-server`."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"

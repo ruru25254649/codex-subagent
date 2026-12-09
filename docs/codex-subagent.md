@@ -1,7 +1,7 @@
 # codex-subagent
 
-Run OpenAI Codex as a subagent of another coding agent (Claude Code, Antigravity `agy`), and
-let the subagent push messages to its parent while it works.
+Run OpenAI Codex as a subagent of another coding agent (Claude Code, Antigravity `agy`, or
+Codex itself), and let the subagent push messages to its parent while it works.
 
 Per subagent you choose:
 
@@ -17,18 +17,39 @@ Per subagent you choose:
 Underneath, every subagent is a thread in its own `codex app-server` process. Python 3.11+,
 standard library only.
 
+Codex starts subagents of its own (`spawn_agent`). They start at once, can take the parent's
+conversation along and, under mcodex, choose a memory profile through `mem-*` agent types. But
+they run under the parent's account, with its compact limit, sandbox and approval policy. A
+Codex parent uses codex-subagent only for what those cannot do: another home (account), its own
+compact limit, sandbox or approval policy, or a memory profile the parent has no `mem-*` type
+for. The plugin's skill and, under `mcp --host codex`, the server's instructions and the
+`codex_start` description tell the agent so.
+
 ## Install
 
 See the [README](../README.md): put `bin/codex-subagent` on PATH, then install the plugin for
-your host (`codex-subagent@subagents` in Claude Code, `plugins/codex-subagent-agy` in agy).
+your host (`codex-subagent@subagents` in Claude Code and in Codex, where you then trust its hooks
+in `/hooks`; `plugins/codex-subagent-agy` in agy).
 
 The plugins contain no code of their own: a skill that teaches the agent the interface, hooks
-that deliver pushes, and (agy) the MCP server entry. They call the `codex-subagent` on PATH.
+that deliver pushes, and (Codex, agy) the MCP server entry. They call the `codex-subagent` on PATH.
+
+On Codex, the plugin's MCP entry settles three things:
+
+- `default_tools_approval_mode = "approve"`: Codex runs the `codex_*` tools without asking.
+  Without it, a Codex with `approval_policy = "never"` refuses every call. What the subagent
+  itself may do is decided by its own home's settings, or `sandbox` and `approval_policy`.
+- `env_vars`: Codex gives an MCP server only a few variables (`HOME`, `PATH`, ...). The entry
+  passes the memory variables, `CODEX_HOME` (so a subagent runs in the parent's home unless
+  given another), the `CODEX_SUBAGENT_*` ones, `XDG_STATE_HOME` and proxy settings.
+- `mcp --host codex`: the server takes the calling thread from each request (`_meta.threadId`).
+
+Codex trusts plugin hooks by content: after updating the plugin, trust its hooks again.
 
 ## The interface
 
 One set of operations, exposed twice: as CLI commands (used by the Claude Code plugin) and as
-MCP tools (`codex-subagent mcp`, used by the agy plugin).
+MCP tools (`codex-subagent mcp`, used by the Codex and agy plugins).
 
 | Operation | CLI | MCP tool | What it does |
 |---|---|---|---|
@@ -57,6 +78,7 @@ MCP tools (`codex-subagent mcp`, used by the agy plugin).
 | `--sandbox`, `--approval-policy` | passed to Codex | the home's settings; nothing is forced |
 | `--approvals decline\|ask` | what to do when Codex asks for approval | `decline`; `ask` pushes the request to the parent |
 | `--cwd`, `--name`, `--instructions`, `--config KEY=JSON` | working directory, label, extra developer instructions, other Codex config | |
+| `--meta KEY=VALUE` (repeatable; MCP: a `meta` object) | your own labels for the job, kept and shown as given (see [The job record](#the-job-record)) | none |
 | `--linger S`, `--turn-timeout S` | how long an idle job keeps its process; interrupt a long turn | 900 s; no limit |
 
 ```console
@@ -96,11 +118,11 @@ This is the model of the hosts' own subagents (Claude Code's `Agent` tool, Codex
 `multi_agent_v2`): the runtime puts the child's messages and final answer into the parent's
 context and wakes it.
 
-| Parent is... | Claude Code | Antigravity |
-|---|---|---|
-| working | `PostToolUse` hook adds the push to its context after the next tool call | the background call below completes; agy tells the agent at its next step |
-| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | `codex_start` and `codex_send` run as background tool calls that complete when the subagent reports; agy wakes the agent with the result |
-| typing a new prompt | `UserPromptSubmit` hook | `PreInvocation` hook |
+| Parent is... | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| working | `PostToolUse` hook adds the push to its context after the next tool call | the same | the background call below completes; agy tells the agent at its next step |
+| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) | `codex_start` and `codex_send` run as background tool calls that complete when the subagent reports; agy wakes the agent with the result |
+| typing a new prompt | `UserPromptSubmit` hook | the same | `PreInvocation` hook |
 
 Each push is delivered exactly once, by whichever path gets there first. `wait`
 (`codex_wait`) still exists for scripts and for hosts without the plugin; with the plugin it
@@ -115,9 +137,21 @@ makes the calls background tasks. If a subagent is working and no call is waitin
 agent was woken by one report and sent nothing back), agy's `Stop` hook keeps the turn open
 until the next report.
 
-Jobs know their parent: the CLI reads `CLAUDE_CODE_SESSION_ID` or `ANTIGRAVITY_CONVERSATION_ID`
-from the host (or `--parent`), and for MCP calls the agy `PostToolUse` hook binds a new job to
-the calling conversation. A job is addressed by its ID or by the `--name` it was given.
+Jobs know their parent. The CLI takes `--parent`, else the host's session variable
+(`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server
+takes, in this order: `CODEX_SUBAGENT_PARENT`; the conversation the request names in its `_meta` (Codex
+sends `threadId`); the session variable of the host given with `mcp --host`, from its own
+environment (another host's variable, inherited from further up, is ignored); else a placeholder
+`mcp-<pid>-<hex>`. All but the first are provisional, marked `parent_provisional` (`call`,
+`environment` or `placeholder`) in the job record, until the host's `PostToolUse` hook sees the
+start call and binds the job to the calling conversation. The hook replaces a provisional parent
+and never one that is not. Updates reach a provisional parent before that only when the request
+named it.
+
+The hook binds a start call that failed after creating its job, too. A start call whose job does
+not exist yet when the hook runs (agy runs the call in the background; the server may still be
+preparing memory) is remembered for ten minutes and bound at that conversation's next hook event.
+A job is addressed by its ID or by the `--name` it was given.
 
 ## How a job runs
 
@@ -140,6 +174,27 @@ the calling conversation. A job is addressed by its ID or by the `--name` it was
   home; the next `send` starts a worker that resumes it. There is no shared broker and nothing
   to clean up when the host session ends.
 
+## The job record
+
+`<state>/jobs/<job>/job.json` holds what `status --json` and `list --json` show. Two of its
+fields are for tools outside the parent, such as a monitor that draws the tree of agents:
+
+- `meta`: the caller's own labels, from `--meta KEY=VALUE` (repeatable) or the MCP `meta`
+  object. A flat object of strings (at most 64 keys, 4096 characters each), kept and returned
+  as given; nothing here interprets a key.
+- `live`: a summary updated with every event, so a monitor need not read `events.jsonl`.
+
+| `live` field | What |
+|---|---|
+| `last_event_at` | time of the latest event (UTC, ISO 8601) |
+| `last_event` | its type and what it is about, one line of at most 100 characters |
+| `last_edge` | the same for the latest event between parent and subagent: `created`, `send`, `notify` or `turn_completed` |
+| `compacts` | context compactions so far |
+| `tool_calls` | `command` and `tool` events so far |
+
+A `live` change does not move `updated`, which tracks the job's own state. A job from an older
+version gets `live` from its whole journal at its next event.
+
 State lives in `$CODEX_SUBAGENT_STATE` (default `~/.local/state/codex-subagent`).
 `CODEX_SUBAGENT_CODEX_BIN` selects the Codex executable and `CODEX_SUBAGENT_MEM_BIN` the `mem`
 CLI (default: on PATH; shell aliases do not apply).
@@ -148,8 +203,8 @@ CLI (default: on PATH; shell aliases do not apply).
 
 - A job runs with the permissions of the process that started it. Started from a sandboxed
   host command, Codex's own sandbox may fail to start, as it does for a `read-only` job
-  started from inside Claude Code's Bash sandbox. On agy the MCP server starts jobs, outside
-  the command sandbox.
+  started from inside Claude Code's Bash sandbox. On Codex and agy the MCP server starts jobs,
+  outside the command sandbox.
 - A push started by a Claude Code *subagent* is delivered to that session's main agent: the
   session ID is all a hook or command can see.
 - Token usage and the auto-compact limit are per Codex thread. Compaction itself is Codex's.
