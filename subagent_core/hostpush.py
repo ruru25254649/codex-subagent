@@ -15,7 +15,9 @@ call returns at once and the work goes on elsewhere. When a reply of the parent 
 such calls and all of them succeeded, the hooks end the turn there instead of letting the host
 give the model their receipts (Claude Code: `PostToolUse` with `continue: false`, and a background
 `PostToolUse` hook takes over as the listener, since no `Stop` hook runs after that; agy:
-`PostInvocation` with `terminationBehavior: terminate`, then `Stop` holds as usual). A reply that
+`PostInvocation` with `terminationBehavior: terminate`, then `Stop` holds as usual). Codex cannot:
+its models call tools from code mode's `exec` script, and it ignores `continue: false` from the
+`PostToolUse` of a call made there (codex-cli 0.175). A reply that
 also did something else, or a call that failed, goes back to the model as usual. Claude Code does
 this only in an interactive session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` ends when the turn
 does. `SUBAGENTS_NEUTRAL=0` turns it off; `SUBAGENTS_NEUTRAL=1` does it in any Claude Code session.

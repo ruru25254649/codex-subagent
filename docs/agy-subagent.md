@@ -182,8 +182,10 @@ A reply that also did something else, or a call that failed, goes back to the mo
 - agy: `PostToolUse` notes every tool call by step; `PostInvocation` answers
   `terminationBehavior: terminate` when the model call that just ran made only such calls and
   none failed. The `Stop` hook then holds the turn as usual.
-- Codex: not yet. Its `PostToolUse` takes `continue: false` too, but whether a `Stop` hook runs
-  after it is unverified, and without one nothing could continue the parent.
+- Codex: not possible (codex-cli 0.175). Its models call tools from code mode's `exec` script,
+  and `PostToolUse` fires only for the call inside it: its `continue: false` is ignored, the
+  script's output goes back to the model, and the model is called once more. (The `Stop` hook
+  does run afterwards and holds the turn as usual.)
 
 `SUBAGENTS_NEUTRAL=0` turns this off; `SUBAGENTS_NEUTRAL=1` makes Claude Code do it outside an
 interactive session too.
@@ -324,6 +326,13 @@ workspace's `.agents` configuration), told to start a subagent with `agy_start` 
 `Stop` hook (`TERMINAL_CUSTOM_HOOK`) held the turn for the 16 seconds the subagent took and
 continued the parent with its answer, which the parent quoted. Two model calls in all: the start
 and the answer. The job's parent was the calling conversation from the start.
+
+codex-cli 0.175 as parent (`codex exec`, the installed `subagents` plugin with its hooks trusted,
+`CODEX_SUBAGENT_BIN` pointing at a wrapper that ran the real hook and then answered
+`continue: false` after `agy_start`): the model called `agy_start` from its `exec` script, the
+wrapper's answer was ignored and the model was called once more (it wrote nothing); then the
+`Stop` hook held the turn and continued it with the subagent's answer, which the model
+repeated. The job was bound to the thread.
 
 Installed for real (`mem` and the `mem-v4` agy plugin, the CLI on PATH, both host plugins, Codex
 hooks trusted by the user):
