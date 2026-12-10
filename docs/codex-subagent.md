@@ -120,7 +120,7 @@ runtime puts the child's messages and final answer into the parent's context and
 | Parent is... | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | working | `PostToolUse` hook adds the push to its context after the next tool call | the same | `PreInvocation` hook adds it before the next model call |
-| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`) | a doorbell (a start, send, answer or wait call still open in the background) is answered, which wakes the agent; the `PreInvocation` hook adds the push. With no doorbell open, as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
+| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`). See [Why Codex holds the turn](#why-codex-holds-the-turn) | a doorbell (a start, send, answer or wait call still open in the background) is answered, which wakes the agent; the `PreInvocation` hook adds the push. With no doorbell open, as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
 | typing a new prompt | `UserPromptSubmit` hook | the same | `PreInvocation` hook |
 
 Each push is delivered exactly once, by whichever path gets there first. There is one listener
@@ -128,29 +128,46 @@ per parent at a time, for both kinds: the hook that holds the parent's lock. The
 exists for scripts; the MCP server has no wait tool, except for agy (`codex_wait`, a doorbell: see
 [Doorbells](agy-subagent.md#doorbells-agy)).
 
-### A start is not a reason to call the model
+### Receipts, and what the parent is told
 
-`codex_start`, `codex_send` and `codex_answer` return at once (on agy they stay open as doorbells instead).
-Their receipt alone gives the parent nothing to do, so a reply that made only such calls, all of which succeeded, ends the turn there instead
-of calling the model again over its whole context; the parent is continued when there is news.
-A reply that also did something else, or a call that failed, goes back to the model as usual.
+`codex_start`, `codex_send` and `codex_answer` return at once (on agy they stay open as doorbells
+instead), and their receipt goes back to the model as any tool result does, as with the hosts'
+own subagents. A receipt costs a model call of its own only when the reply made nothing else;
+otherwise it goes along with the results of the parent's own calls. So the server's
+instructions, the `codex_start` description and the skill tell the parent:
 
-- Claude Code: the plugin's `PostToolUse` hook on those calls reads the reply from the transcript
-  (written a moment after the calls run) and, when the reply made only such calls and the server
-  noted each as done (`claudecode/toolUseId`), answers `continue: false`. No `Stop` hook runs
-  after that, so a second `PostToolUse` hook, run in the background (`asyncRewake`), becomes the
-  listener. Only in an interactive session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` would end.
-- agy: `PostInvocation` reads the step's tool calls from agy's transcript (`PLANNER_RESPONSE`
-  entries from `initialNumSteps` on) and answers `terminationBehavior: terminate` when the model
-  call that just ran made only such calls (and `codex_wait`, `agy_*` alike) and none failed. The
-  calls go on in the background; the `Stop` hook lets the turn end while a doorbell is open.
-- Codex: not possible (codex-cli 0.175). Its models call tools from code mode's `exec` script,
-  and `PostToolUse` fires only for the call inside it: its `continue: false` only replaces the
-  call's output for the model, and the model is called once more. (The `Stop` hook does run
-  afterwards and holds the turn as usual.)
+- to make the calls of its own work for the request in the same reply as the start;
+- not to call `codex_status` or sleep to wait for a subagent: its news comes by itself;
+- to end its turn when it has nothing else to do.
 
-`SUBAGENTS_NEUTRAL=0` turns this off; `SUBAGENTS_NEUTRAL=1` makes Claude Code do it outside an
-interactive session too.
+In Claude Code, `codex_start`, `codex_send` and `codex_answer` are loaded up front (`_meta`
+`anthropic/alwaysLoad`, Claude Code 2.1.285+): behind its tool search the model loaded the
+start tool beside its own work, and then made the start alone in its next reply.
+
+Until 0.8 the hooks ended a reply made only of such calls instead (Claude Code `PostToolUse`
+`continue: false`, agy `PostInvocation` `terminate`). Measured against the hosts' own subagents,
+that saved next to nothing, and where it did, it held back what the parent had done until its
+subagent reported. See [Receipts](codex-subagent-design.md#receipts) for the measurements.
+Codex never could: `continue: false` from its `PostToolUse` only replaces the call's output for
+the model. Installed hooks of an older plugin are harmless: the background `PostToolUse` hook of
+0.8 returns at once, and agy's `PostInvocation` answers nothing.
+
+### Why Codex holds the turn
+
+No Codex hook can start a turn later, so while a subagent works the `Stop` hook keeps the
+parent's turn open, without a model call, and continues it with the news. A message the user
+types meanwhile waits until the hold ends; to be heard at once, the user interrupts first (Esc).
+
+codex-cli's app-server daemon offers a way out for some sessions, and the plugin does not take
+it. A client of the daemon can start a turn on an idle thread with `turn/start`, `input: []` and
+a `toolOutput` item, and a TUI attached to the daemon shows that turn as its own. But a TUI runs
+its own app-server, which the daemon cannot reach, whenever it is started with a `-c` override
+(other than a boolean `features.*` and a few display keys), `--profile` or `--no-daemon`, and
+memory-framework's `mcodex` passes `-c` for its memory roles. Its Codex hooks also act only in
+the environment of their own launch, which a shared daemon does not have. The `Stop` hold works
+however Codex was started, under every account (`CODEX_HOME`) and with `mcodex`. A Codex that
+let the plugin start a turn in its own app-server would not need the hold; that is a change to
+Codex, for later. See [Waking an idle Codex parent](codex-subagent-design.md#waking-an-idle-codex-parent).
 
 ### What wakes the parent, and when
 

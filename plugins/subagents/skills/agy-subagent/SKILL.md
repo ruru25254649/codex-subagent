@@ -49,9 +49,9 @@ marked "Updates from agy subagents you started", with the latest progress of
 subagents still working. Each update arrives once, and updates that come close together arrive
 together. Routine progress does not wake you.
 
-So after starting a subagent, carry on with other work, or end your turn if there is nothing
-else to do: you are continued with its update. A reply that only starts or messages subagents
-may end your turn by itself.
+So do not check its status or sleep to wait for it. If you have other work of your own for the
+request, make its calls in the same reply as the start; when you have nothing else to do, end
+your turn: you are continued with its update.
 
 If you are agy, `agy_start`, `agy_send` and `agy_answer` run in the background and stay
 open until a subagent has news, which is how its update wakes you: do not wait for them, and

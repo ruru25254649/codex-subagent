@@ -17,9 +17,10 @@ placeholder unique to this server. All but the explicit one and agy's are provis
 confirms or replaces them. Only a sure or a request-named parent has its updates delivered by the
 hooks before that.
 
-The server notes how each start, send and answer call ended, under the host's ID for the call
-when the request has one (Claude Code's `claudecode/toolUseId`), and when one failed: the hooks
-end a reply made only of such calls without calling the model again (see `subagent_core.marks`).
+Under `--host claude`, start, send and answer carry `_meta` `anthropic/alwaysLoad`, so that Claude
+Code loads them up front instead of behind its tool search: the model can then make them in its
+first reply, alongside its own work, as it does with Claude Code's own `Agent` tool (see
+docs/codex-subagent-design.md, "Receipts").
 `--listen`, the old mode in which agy ran start and send in the background until a report, is
 accepted and ignored.
 
@@ -45,11 +46,11 @@ from .store import CALLER_GUESSED, CALLER_REPORTED, CALLER_UNKNOWN, PLACEHOLDER_
 LOOK_AGAIN = 120.0  # a status asked again this soon, with nothing new, waits for something new
 HOLD_MAX = 600.0    # at most this long; within every host's tool-call timeout
 HOLD_POLL = 0.5
-NEUTRAL_OPERATIONS = ("start", "send", "answer")   # calls that leave the parent nothing to do
-DOORBELLS = (*NEUTRAL_OPERATIONS, "wait")         # under --bells, calls that stay open until news
+DISPATCH = ("start", "send", "answer")   # calls that hand work to subagents and return at once
+DOORBELLS = (*DISPATCH, "wait")         # under --bells, calls that stay open until news
 BELL_MAX = 86000.0  # a doorbell is answered before agy's time limit for the call (86400 s) ends it
 AGY_CALLER = "antigravity.google/conversation_id"
-CLAUDE_CALL = "claudecode/toolUseId"
+ALWAYS_LOAD = "anthropic/alwaysLoad"   # Claude Code 2.1.285+: load the tool up front, not behind tool search
 
 
 def schema(properties: dict, required: tuple[str, ...] = ()) -> dict:
@@ -137,8 +138,10 @@ class McpServer:
             f"the next turn of the same {cls.CONVERSATION}) and {p}_answer. The subagent's questions, important "
             "findings and the final answer of each turn reach you by themselves (with the subagents plugin), "
             "with the latest progress of those still working; routine progress does not wake you. There is "
-            "nothing to wait for and nothing to poll: carry on with your own work, and when you have nothing "
-            f"else to do, end your turn; you are continued with the news. {p}_status shows a job's progress and "
+            f"nothing to wait for and nothing to poll: do not call {p}_status or sleep to wait for a subagent. "
+            "If you have other work of your own for the request, make its calls in the same reply as the start; "
+            "when you have nothing else to do, end your turn: you are continued with the news. "
+            f"{p}_status shows a job's progress and "
             "what it is doing; asked again soon with nothing new, it waits until something changes."
         )
 
@@ -152,7 +155,8 @@ class McpServer:
                 "description": (
                     f"Start {cls.a_title()} subagent on a task and return immediately with its job ID. Write the "
                     "prompt as a complete brief: the subagent starts with no knowledge of this conversation. "
-                    "Choose its memory. Give it a name; the name works wherever a job is asked for."
+                    "Choose its memory. Give it a name; the name works wherever a job is asked for. If you have "
+                    "other work of your own for the request, make its calls in this same reply."
                 ),
                 "inputSchema": schema({
                     "prompt": {"type": "string", "description": "The task, self-contained."},
@@ -358,6 +362,8 @@ class McpServer:
                                        "subagents has news for you, which comes with it: do not wait for it.")
             if note and tool["name"] == f"{p}_start":
                 tool["description"] += " " + note
+            if self.host == "claude" and tool["name"] in {f"{p}_{operation}" for operation in DISPATCH}:
+                tool["_meta"] = {ALWAYS_LOAD: True}
         if self.bells:
             tools.append(self.wait_tool())
         return tools
@@ -393,8 +399,9 @@ class McpServer:
         if operation == "start":
             view = self.start_job(a, self.launch(a, request_meta))
             self.started.append(str(view["job"]))
-            return fmt.job_text(view) + ("\nIts questions, findings and final answer reach you by themselves: carry "
-                                         "on, or end your turn when you have nothing else to do.")
+            return fmt.job_text(view) + ("\nIts questions, findings and final answer reach you by themselves, so do "
+                                         "not wait or poll for them: carry on with your own work, or end your turn "
+                                         "when you have nothing else to do.")
         if operation == "send":
             view = api.send(a["job"], a["prompt"], queue=bool(a.get("queue")), model=a.get("model"),
                             effort=a.get("effort"))
@@ -495,13 +502,6 @@ class McpServer:
             text, failed = f"error: missing argument {exc}", True
         except Exception as exc:
             text, failed = f"error: {type(exc).__name__}: {exc}", True
-        if operation in NEUTRAL_OPERATIONS:
-            # For the hooks that decide whether the reply that made this call needs the model again.
-            roots = self.roots()
-            call_id = request_meta.get(CLAUDE_CALL) if isinstance(request_meta, dict) else None
-            marks.note_call(roots, call_id, not failed)
-            if failed:
-                marks.note_failed(roots, self.caller(request_meta))
         if bell is not None:
             if failed:
                 self._take_down(self.caller(request_meta), bell)  # Its error is the news: answer at once.

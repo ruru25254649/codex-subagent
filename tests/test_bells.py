@@ -236,33 +236,3 @@ def test_news_with_nothing_listening_says_how_to_listen(agy, monkeypatch, capsys
     (step,) = hook(monkeypatch, capsys, "PreInvocation", {"conversationId": parent})["injectSteps"]
     text = step["systemMessage"]["systemMessage"]
     assert "reports a finding: half way" in text and "Nothing is listening" in text and "agy_wait" in text
-
-
-def planner(path: Path, step: int, calls: list[dict]) -> None:
-    with open(path, "a") as handle:
-        handle.write(json.dumps({"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-                                 **({"tool_calls": calls} if calls else {"content": "done"})}) + "\n")
-
-
-def test_postinvocation_reads_the_steps_calls_from_the_transcript(agy, monkeypatch, capsys, tmp_path):
-    parent = "12121212-1111-2222-3333-444444444444"
-    view = api.start("SLOW", memory_choice="none", parent=parent, linger=60)
-    agy.settle(view["job"], "running")
-    transcript = tmp_path / "transcript.jsonl"
-
-    def post(first: int) -> dict:
-        return hook(monkeypatch, capsys, "PostInvocation", {"conversationId": parent, "initialNumSteps": first,
-                                                             "transcriptPath": str(transcript)})
-
-    planner(transcript, 1, [{"name": "mcp_agy_agy_start", "args": {"toolSummary": '"Start"'}},
-                            {"name": "mcp_codex_codex_wait", "args": {}}])
-    assert post(1) == {"terminationBehavior": "terminate"}
-    planner(transcript, 5, [{"name": "call_mcp_tool", "args": {"ServerName": '"agy"', "ToolName": '"agy_send"'}}])
-    assert post(4) == {"terminationBehavior": "terminate"}
-    planner(transcript, 8, [{"name": "mcp_agy_agy_start", "args": {}}, {"name": "run_command", "args": {}}])
-    assert post(8) == {}
-    planner(transcript, 10, [])
-    assert post(10) == {}
-    # Written a moment after the hook began.
-    threading.Timer(0.3, lambda: planner(transcript, 12, [{"name": "mcp_agy_agy_answer", "args": {}}])).start()
-    assert post(12) == {"terminationBehavior": "terminate"}

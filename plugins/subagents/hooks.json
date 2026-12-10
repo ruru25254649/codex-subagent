@@ -7,13 +7,6 @@
         "timeout": 20
       }
     ],
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "sh ./hooks/hook.sh agy PostInvocation",
-        "timeout": 20
-      }
-    ],
     "Stop": [
       {
         "type": "command",

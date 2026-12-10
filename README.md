@@ -19,9 +19,10 @@ the host's hooks deliver them into the parent's context, and wake a parent that 
 Routine progress is only recorded, for `status` to show, and comes along with the next update
 that wakes the parent; it never interrupts the parent itself. Updates that come close together,
 from any of the parent's subagents of either kind, wake it once. Starting or messaging a
-subagent returns at once, and a reply that does nothing else ends the parent's turn instead of
-calling its model again for the receipts. The parent never has to wait or poll; `send` answers
-or redirects a subagent while it works.
+subagent returns at once, and the parent goes on with its own work in the same reply. The parent
+never has to wait or poll; `send` answers or redirects a subagent while it works. A Codex parent
+has no way to be woken later, so its turn is held open while its subagents work (see
+[Why Codex holds the turn](docs/codex-subagent.md#why-codex-holds-the-turn)).
 
 Python 3.11+, standard library only.
 

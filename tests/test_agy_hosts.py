@@ -210,7 +210,7 @@ def test_agy_stop_holds_the_turn_while_a_subagent_works(agy, monkeypatch, capsys
     assert hook(monkeypatch, capsys, "agy", "Stop", cancelled) == {"decision": "stop"}
 
 
-def agy_step(monkeypatch, capsys, conversation: str, number: int, calls: list[tuple[str, bool]], mcp_failed: bool = False):
+def agy_step(monkeypatch, capsys, conversation: str, number: int, calls: list[tuple[str, bool]]):
     """One model call of an agy agent: PreInvocation, its tool calls (name, failed) and PostInvocation."""
     first = 10 * number
     hook(monkeypatch, capsys, "agy", "PreInvocation", {"conversationId": conversation, "invocationNum": number,
@@ -220,30 +220,20 @@ def agy_step(monkeypatch, capsys, conversation: str, number: int, calls: list[tu
                    "toolCall": {"id": f"t{number}-{index}", "name": name, "args": {}}}
         if failed:
             payload["error"] = "boom"
-        if mcp_failed and index == len(calls) - 1:
-            from subagent_core import marks
-            marks.note_failed([store.Job.state_root()], conversation)
         assert hook(monkeypatch, capsys, "agy", "PostToolUse", payload) == {}
     return hook(monkeypatch, capsys, "agy", "PostInvocation", {"conversationId": conversation, "invocationNum": number,
                                                                "initialNumSteps": first})
 
 
-def test_agy_ends_a_step_that_only_started_or_messaged_subagents(agy, monkeypatch, capsys):
+def test_agy_gives_the_model_the_receipts_of_a_step_that_only_started_subagents(agy, monkeypatch, capsys):
+    """Receipts go back to the model (0.9): PostInvocation, which a plugin installed before 0.9 still
+    sends, never ends the step."""
     conversation = "cccccccc-2222-3333-4444-555555555555"
     start_call = "mcp_agy_agy_start"
-    # No subagent of this conversation yet: nothing to wait for.
-    assert agy_step(monkeypatch, capsys, conversation, 0, [(start_call, False)]) == {}
     view = start("SLOW", parent=conversation)
     agy.settle(view["job"], "running")
-    assert agy_step(monkeypatch, capsys, conversation, 1, [(start_call, False), ("mcp_codex_codex_send", False)]) == {
-        "terminationBehavior": "terminate"}
-    # The step also ran a command, or a call failed (in agy's eyes or the server's): the model goes on.
-    assert agy_step(monkeypatch, capsys, conversation, 2, [(start_call, False), ("run_command", False)]) == {}
-    assert agy_step(monkeypatch, capsys, conversation, 3, [(start_call, True)]) == {}
-    assert agy_step(monkeypatch, capsys, conversation, 4, [(start_call, False)], mcp_failed=True) == {}
-    assert agy_step(monkeypatch, capsys, conversation, 5, []) == {}  # No tool call: agy stops by itself.
-    monkeypatch.setenv("SUBAGENTS_NEUTRAL", "0")
-    assert agy_step(monkeypatch, capsys, conversation, 6, [(start_call, False)]) == {}
+    assert agy_step(monkeypatch, capsys, conversation, 1, [(start_call, False), ("mcp_codex_codex_send", False)]) == {}
+    assert agy_step(monkeypatch, capsys, conversation, 2, [(start_call, False)]) == {}
 
 
 # -- plugins ---------------------------------------------------------------------------

@@ -104,10 +104,8 @@ A pushed event is claimed under a lock, exactly once, by the first of:
      last news. (Until 0.6, under `mcp --listen`, each such call completed with its own
      subagent's report, and every one woke the parent for its own turn.) The `Stop` hold
      remains for when no call is open. See [Doorbells](agy-subagent.md#doorbells-agy).
-   - A reply that only started, messaged or answered subagents ends the turn without a model
-     call for the receipts (Claude Code `PostToolUse` `continue: false`, after which a
-     background `PostToolUse` hook is the listener; agy `PostInvocation` `terminate`). See
-     [the reference](codex-subagent.md#a-start-is-not-a-reason-to-call-the-model).
+   - The receipts of start, send and answer calls go back to the model, as with the hosts' own
+     subagents; no hook ends a turn for them any more. See [Receipts](#receipts).
 3. the command's `wait`, for scripts.
 
 A parent is identified by what its host exposes: `CLAUDE_CODE_SESSION_ID` and
@@ -136,12 +134,109 @@ Measured on agy 1.5.23, each of these rules out a CLI-only agy plugin:
   looking at, so it is not used for delivery.
 
 In Claude Code a worker started from a Bash command survives it, the session ID is in the
-command's environment, and the `Stop` hook can wake the agent, so the CLI with a skill is the
-whole binding and no tool schemas are loaded.
+command's environment, and the `Stop` hook can wake the agent, so the CLI with a skill was the
+whole binding there until 0.7. Since then the plugin runs the MCP servers in Claude Code too,
+with start, send and answer loaded up front (see [Receipts](#receipts)).
 
 Hooks are written to be harmless: the shell shims do one directory test when the machine has
 no jobs, print the host's neutral answer when the CLI is missing or fails, and the agy plugin
 registers no `PreToolUse` hook, because agy treats a failed one as a denial.
+
+## Receipts
+
+A start, send or answer call returns at once (on agy it stays open as a doorbell, and the model
+gets agy's placeholder), and the host gives its receipt to the model like any tool result. That
+is how the hosts treat their own subagents, and since 0.9 the plugin does not interfere. 0.8
+ended a reply made only of such calls instead (Claude Code: `PostToolUse` `continue: false`,
+with a background `PostToolUse` hook as the listener; agy: `PostInvocation` `terminate`), to
+save the model call over the parent's whole context that such a receipt costs. Measured
+against the hosts' own subagents, that saved next to nothing and cost the user something:
+
+- A receipt costs a model call of its own only when the reply made nothing but such calls. A
+  reply that also does the parent's own work needs the next model call for that work's results
+  anyway, and the receipt goes along with them. The hosts' own subagents are used that way:
+  given a subagent's task and a part of their own, Opus with `Agent` and gemini-4-neon with
+  `invoke_subagent` started the subagent in their first reply, beside their own first calls,
+  unless the task needed their part done first (6 runs of 8 each).
+- Where a reply was left with nothing but such calls, the parent had mostly done its own part
+  first (counted the lines, listed the TODOs, fixed the bug) and started the subagent last. The
+  receipt's model call is where it tells the user; ending the turn there held that back until
+  the subagent reported, which may be hours. Of the 36 turns 0.8 ended in all our runs (at low
+  and medium effort), 21 held back the parent's own results, and 2 of 3 runs of Haiku that
+  started the subagent first and meant to fix the bug next left the fix until the subagent
+  reported. Telling the model to put
+  what it has for the user into that reply worked for Haiku (7 runs of 8) and not for Opus (0
+  of 4). Ending the turn only when the turn did nothing else would have been safe, and would
+  have kept 5 of the 36.
+
+What does reduce model calls:
+
+- Claude Code: the plugin's tools sat behind tool search, so the model's first reply loaded the
+  start tool alongside its own work, and the start was left alone in its next reply. Loaded up
+  front (`_meta` `anthropic/alwaysLoad` on start, send and answer, Claude Code 2.1.285+), Opus
+  made the start in the same reply as its own calls in all 8 runs, in its first reply in 6, as
+  with `Agent`. Before, its first reply loaded the tool beside its own work in all 8 runs, and
+  the start came in the next. (Measured with the whole server loaded up front, `alwaysLoad` in
+  `.mcp.json`; the plugin marks only the three tools, and Claude Code 2.1.340 loads those up
+  front while the others stay behind tool search.)
+- Codex: its models wait. With its own `spawn_agent`, gpt-6.2-sol started the subagent alone,
+  did its part, and then waited in the turn (14 waits in 10 runs). With a start tool like the
+  plugin's and no word against it, it checked status or slept 7 to 17 times in a run. Told not
+  to check status or sleep, and to end its turn when done, it never did (12 runs at low effort,
+  10 at medium), and it started the subagent in the same reply as its own calls (10 of 10).
+  The plugin's `Stop` hold then waits without a model call.
+
+So the server's instructions, the start tool and the skill tell every parent to make its own
+calls in the same reply as the start, and not to check status or sleep to wait for a subagent.
+
+The measurements, December 2026: Claude Code 2.1.340 with Opus 5.5, agy 1.5.27 with
+gemini-4-neon and codex-cli 0.175.0 with gpt-6.2-sol, all at medium effort (and Claude Code with
+Haiku and agy at low effort for 0.8's ended turns). Five tasks: a summary by the subagent while
+the parent counts lines; start a subagent on a test, then fix a bug; two reviewers while the
+parent lists the TODOs; fix a bug and have the subagent document it; pure delegation. Two runs
+each, against the hosts' own subagents. For the four tasks with a part of the parent's own:
+
+| Parent | | Model calls per task, with the wake | Own part told before the subagent's report |
+|---|---|---|---|
+| Claude Code, Opus 5.5 | `Agent` | 5.0 | 8 of 8 |
+| | plugin 0.8 | 5.5 | 4 of 8 |
+| | tools up front (0.8's ended turns still on) | 5.25 | 6 of 8 |
+| agy, gemini-4-neon | `invoke_subagent` | 5.5 | 8 of 8 |
+| | plugin 0.8 (2 ended turns) | 5.25 | 8 of 8 |
+| Codex, gpt-6.2-sol | `spawn_agent` | 8.1 | 7 of 8 |
+| | a start tool as the plugin's, no receipt text, told not to poll | 5.75 | 8 of 8 |
+
+For Codex the start tool was a stand-in (a dynamic tool of `codex app-server`), and the wake
+that would bring the subagent's report later is counted as one model call. The calls the
+plugin saves there are waits, not receipts: on stock Codex a receipt always costs its model
+call, and with the start made alongside other work it costs nothing extra.
+
+## Waking an idle Codex parent
+
+Codex has no hook that runs after a turn and can start another. The plugin's `Stop` hook holds
+the turn while a subagent works (no model call while held) and continues it with the news. The
+cost: while the turn is held, a message the user types waits for the hold to end; to be heard
+at once, the user interrupts first (Esc).
+
+codex-cli 0.175's app-server could do better for some sessions. A client of its app-server
+daemon (`$CODEX_HOME/app-server-control/app-server-control.sock`) can call `turn/start` on a
+thread with `input: []` and a `toolOutput` (experimental API): on an idle thread that starts a
+turn that is not a user message, and into a busy one it is steered. A TUI attached to the daemon
+shows such a turn as its own (the tool output itself stays hidden), and Enter steers, Tab queues
+and Esc interrupts as usual. (Verified against an app-server on a socket and in Codex's source,
+not yet in a TUI.)
+
+It does not reach a TUI that runs its own app-server, and `mcodex` starts one. A TUI joins the
+daemon only without `-c` overrides (bar boolean `features.*` and a few display keys),
+`--profile`, `--no-daemon` and a few others; `mcodex` passes `-c agents.mem-<profile>.description=…`
+for its memory roles. Nor could it be let in: `mcodex`'s Codex hooks act only with its launch's
+environment (`MEM_CODEX_HOOKS=1`, the owner's PID, the profile), and the hooks of a thread that a
+shared daemon hosts run with the daemon's. Several accounts are no problem in themselves: each
+`CODEX_HOME` has its own daemon, and the plugin would use the parent's.
+
+So the plugin keeps the `Stop` hold, which works under every launch. A Codex whose embedded
+app-server listened on a private socket, named to the session's own processes, would let the
+plugin wake any session without holding its turn; that is a patch to Codex, for later.
 
 ## Protocol facts relied on (codex-cli 0.170.0)
 

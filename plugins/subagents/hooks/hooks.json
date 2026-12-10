@@ -9,17 +9,6 @@
             "timeout": 20
           }
         ]
-      },
-      {
-        "matcher": "mcp__.*__(codex|agy)_(start|send|answer)",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" claude PostToolUseListener",
-            "timeout": 86400,
-            "asyncRewake": true
-          }
-        ]
       }
     ],
     "UserPromptSubmit": [

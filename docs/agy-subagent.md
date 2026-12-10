@@ -190,37 +190,28 @@ in one model call. The doorbells of a parent are answered:
   background call before it exits;
 - one, saying so, before agy's time limit for a call (`timeoutSeconds`, a day).
 
-`PostInvocation` reads the step's calls from agy's transcript and ends the turn
-(`terminate`) when it made only such calls; `Stop` then lets the turn end, and the user can type
-while subagents work. If no doorbell is open while a subagent works (the user typed after the
-last one was answered), the parent is told to make one `agy_wait` call: in the news the
-`PreInvocation` hook adds, or by the `Stop` hook continuing the turn once. If it does not, the
-`Stop` hook keeps the turn open as before.
+`Stop` lets the turn end while a doorbell is open, and the user can type while subagents work.
+If no doorbell is open while a subagent works (the user typed after the last one was answered),
+the parent is told to make one `agy_wait` call: in the news the `PreInvocation` hook adds, or by
+the `Stop` hook continuing the turn once. If it does not, the `Stop` hook keeps the turn open as
+before.
 
-### A start is not a reason to call the model
+### Receipts, and what the parent is told
 
-`agy_start`, `agy_send` and `agy_answer` return at once (on agy they stay open as doorbells instead).
-Their receipt alone gives the parent nothing to do, so a reply that made only such calls, all of
-which succeeded, ends the turn there instead of calling the model again over its whole context;
-the parent is continued when there is news.
-A reply that also did something else, or a call that failed, goes back to the model as usual.
+`agy_start`, `agy_send` and `agy_answer` return at once (on agy they stay open as doorbells
+instead, and the model gets agy's placeholder), and their receipt goes back to the model as any
+tool result does, as with the hosts' own subagents. A receipt costs a model call of its own only
+when the reply made nothing else; otherwise it goes along with the results of the parent's own
+calls. So the server's instructions, the `agy_start` description and the skill tell the parent
+to make the calls of its own work in the same reply as the start, not to call `agy_status` or
+sleep to wait for a subagent, and to end its turn when it has nothing else to do. In Claude Code
+the three tools are loaded up front (`_meta` `anthropic/alwaysLoad`), so that the start does not
+come alone in the reply after the one that loaded it.
 
-- Claude Code: the plugin's `PostToolUse` hook on those calls reads the reply from the transcript
-  (written a moment after the calls run) and, when the reply made only such calls and the server
-  noted each as done (`claudecode/toolUseId`), answers `continue: false`. No `Stop` hook runs
-  after that, so a second `PostToolUse` hook, run in the background (`asyncRewake`), becomes the
-  listener. Only in an interactive session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` would end.
-- agy: `PostInvocation` reads the step's tool calls from agy's transcript (`PLANNER_RESPONSE`
-  entries from `initialNumSteps` on) and answers `terminationBehavior: terminate` when the model
-  call that just ran made only such calls (and `agy_wait`, `codex_*` alike) and none failed. The
-  calls go on in the background; the `Stop` hook lets the turn end while a doorbell is open.
-- Codex: not possible (codex-cli 0.175). Its models call tools from code mode's `exec` script,
-  and `PostToolUse` fires only for the call inside it: its `continue: false` only replaces the
-  call's output for the model, and the model is called once more. (The `Stop` hook does run
-  afterwards and holds the turn as usual.)
-
-`SUBAGENTS_NEUTRAL=0` turns this off; `SUBAGENTS_NEUTRAL=1` makes Claude Code do it outside an
-interactive session too.
+Until 0.8 the hooks ended a reply made only of such calls instead (Claude Code `PostToolUse`
+`continue: false`, agy `PostInvocation` `terminate`). Measured against the hosts' own subagents
+it saved next to nothing, and where it did, it held back what the parent had done until its
+subagent reported. See [Receipts](codex-subagent-design.md#receipts).
 
 ### What wakes the parent, and when
 
@@ -345,6 +336,9 @@ Codex 0.174 as parent (plugin installed from the local marketplace, hooks truste
 Claude Code 2.1.337 as parent (`claude -p`, Haiku, `--plugin-dir`): asked to give the subagent
 the profile that fits a code-review question, it chose `code-review`, ended its turn, and the
 `Stop` hook brought back the subagent's answer.
+
+The next three runs checked 0.8's ended turns, which 0.9 removed (see
+[Receipts](codex-subagent-design.md#receipts)); what they show of the wakes still holds.
 
 Claude Code 2.1.340 as parent through the MCP tools (a stream-json session, so it outlives a
 turn; Haiku; `--plugin-dir plugins/subagents`; `SUBAGENTS_NEUTRAL=1` since such a session is not

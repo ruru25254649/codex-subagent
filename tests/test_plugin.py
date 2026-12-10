@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 import agy_subagent
@@ -30,7 +29,7 @@ def test_one_plugin_with_one_version():
     assert not list(REPOSITORY.glob("plugins/*-subagent*"))  # The per-kind, per-host plugins are gone.
 
 
-def test_claude_code_runs_both_servers_and_the_neutral_hooks():
+def test_claude_code_runs_both_servers_and_the_hooks():
     servers = load(".mcp.json")["mcpServers"]
     assert {name: (server["command"], server["args"]) for name, server in servers.items()} == {
         "codex-subagent": ("codex-subagent", ["mcp", "--host", "claude"]),
@@ -40,14 +39,10 @@ def test_claude_code_runs_both_servers_and_the_neutral_hooks():
     assert set(hooks) == {"PostToolUse", "UserPromptSubmit", "Stop"}
     (stop,) = hooks["Stop"][0]["hooks"]
     assert stop["asyncRewake"] is True and stop["timeout"] >= 86400
-    every_tool, calls = hooks["PostToolUse"]
+    # Receipts go back to the model (0.9): no hook ends a turn, so none has to listen in Stop's place.
+    (every_tool,) = hooks["PostToolUse"]
     assert "matcher" not in every_tool and "asyncRewake" not in every_tool["hooks"][0]
-    (listener,) = calls["hooks"]
-    assert listener["asyncRewake"] is True and listener["timeout"] >= 86400 and "PostToolUseListener" in listener["command"]
-    for kind in ("codex", "agy"):
-        for operation, matches in (("start", True), ("send", True), ("answer", True), ("status", False)):
-            name = f"mcp__plugin_subagents_{kind}-subagent__{kind}_{operation}"
-            assert bool(re.fullmatch(calls["matcher"], name)) is matches, name
+    assert "PostToolUseListener" not in json.dumps(hooks)
 
 
 def test_codex_gets_both_servers_and_plain_hooks():
@@ -85,9 +80,9 @@ def test_agy_gets_both_servers_with_doorbells_and_its_own_hooks():
             assert tools[f"{prefix}_{operation}"] == {"eager": True, "background": "always"}
         assert tools[f"{prefix}_status"] == {"eager": True}
     hooks = load("hooks.json")["subagents"]
-    # No PreToolUse: it could deny tools on failure. No PostToolUse: PostInvocation reads the
-    # step's calls from agy's transcript, and a background call's PostToolUse comes only at its end.
-    assert set(hooks) == {"PreInvocation", "PostInvocation", "Stop"}
+    # No PreToolUse: it could deny tools on failure. No PostToolUse: a background call's comes only at
+    # its end. No PostInvocation: receipts go back to the model (0.9), so no step is ended for them.
+    assert set(hooks) == {"PreInvocation", "Stop"}
     assert hooks["Stop"][0]["timeout"] >= 86400
     for event, entries in hooks.items():
         assert all(handler["command"] == f"sh ./hooks/hook.sh agy {event}" for handler in entries)

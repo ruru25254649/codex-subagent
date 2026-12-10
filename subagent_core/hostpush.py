@@ -14,17 +14,11 @@ own subagents:
   turn open until the subagent pushes, then continues the parent with the update. So does agy's
   when nothing else is listening and the agent, told so, did not open a doorbell (`<prefix>_wait`).
 
-Starting, messaging or answering a subagent is not a reason to call the parent's model again: the
-work goes on elsewhere. When a reply of the parent consists only of such calls and none of them
-failed, the hooks end the turn there instead of letting the host give the model their receipts
-(Claude Code: `PostToolUse` with `continue: false`, and a background `PostToolUse` hook takes over
-as the listener, since no `Stop` hook runs after that; agy: `PostInvocation` with
-`terminationBehavior: terminate`, from the tool calls of the step in agy's transcript). Codex
-cannot: `continue: false` from `PostToolUse` only replaces the call's output for the model (and
-its models call tools from code mode's `exec` script). A reply that also did something else, or a
-call that failed, goes back to the model as usual. Claude Code does this only in an interactive
-session (`CLAUDE_CODE_ENTRYPOINT=cli`): `claude -p` ends when the turn does. `SUBAGENTS_NEUTRAL=0`
-turns it off; `SUBAGENTS_NEUTRAL=1` does it in any Claude Code session.
+The receipts of start, send and answer calls go back to the model as the host gives them, as for
+the hosts' own subagents. Until 0.8 the hooks ended a reply made only of such calls instead; measured
+against the hosts' own subagents, that saved next to no model call (a receipt shares the model call
+that the reply's other calls need anyway) and held back what the parent had done until its
+subagent reported (see docs/codex-subagent-design.md, "Receipts").
 
 One hook listens for a parent at a time: the one that takes the parent's listener lock (see
 `subagent_core.family`), for every kind; hosts that run a Stop's hooks one after another give the
@@ -56,14 +50,7 @@ from .api import Api, ApiError
 from .store import CALLER_REPORTED, CLAIM_TTL, StoreError, unbound
 
 HOSTS = ("claude", "codex", "agy")
-NEUTRAL_OPERATIONS = ("start", "send", "answer")
-AGY_NEUTRAL = (*NEUTRAL_OPERATIONS, "wait")   # agy's doorbells (`mcp --bells`)
-TRANSCRIPT_WAIT = 4.0   # how long Claude Code may take to write the reply that made a call
-AGY_TRANSCRIPT_WAIT = 1.0   # how long agy may take to write the step whose model call just ended
 DOORBELL_WAIT = 2.0     # how long agy's Stop allows a server to hang the doorbell of a call just made
-REST_WAIT = 10.0        # how long the background listener waits for the turn to be ended for it
-TRANSCRIPT_TAIL = 1 << 20
-STOP_REASON = "Subagent at work: Claude continues when it reports (type to go on meanwhile)."
 
 
 def _host_present(started_under: int) -> bool:
@@ -78,112 +65,6 @@ def _host_present(started_under: int) -> bool:
         return True
 
 
-def neutral_enabled() -> bool:
-    return os.environ.get("SUBAGENTS_NEUTRAL", "").strip().lower() not in ("0", "false", "no", "off")
-
-
-def claude_neutral() -> bool:
-    """Claude Code: only an interactive session (`claude -p` ends with the turn), unless forced."""
-    forced = os.environ.get("SUBAGENTS_NEUTRAL", "").strip().lower() in ("1", "true", "yes", "on")
-    return neutral_enabled() and (forced or os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "cli")
-
-
-def reply_tool_calls(transcript: object, tool_use_id: str, wait: float = TRANSCRIPT_WAIT) -> list[tuple[str, str]] | None:
-    """The tool calls (ID, name) of the Claude Code reply that made `tool_use_id`, from its transcript.
-
-    Claude Code writes the reply once it is complete, as one entry per content block, all with the
-    message's ID and stop reason, and a moment after the calls may have run. None when the reply
-    does not show up in time.
-    """
-    if not isinstance(transcript, str) or not transcript:
-        return None
-    deadline = time.monotonic() + wait
-    found_at = None
-    while True:
-        entries = _tail_entries(Path(transcript))
-        message_id = None
-        for entry in entries:
-            message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
-            content = message.get("content") if isinstance(message.get("content"), list) else []
-            if any(isinstance(block, dict) and block.get("id") == tool_use_id for block in content) and message.get("stop_reason"):
-                message_id = message.get("id")
-        if message_id:
-            if found_at is None:
-                found_at = time.monotonic()  # Its other blocks are written right after; read once more.
-            elif time.monotonic() - found_at >= 0.2:
-                calls = []
-                for entry in entries:
-                    message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
-                    if message.get("id") != message_id or not isinstance(message.get("content"), list):
-                        continue
-                    calls += [(str(block.get("id")), str(block.get("name"))) for block in message["content"]
-                              if isinstance(block, dict) and block.get("type") == "tool_use"]
-                return list(dict.fromkeys(calls))
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(0.05)
-
-
-def agy_step_tools(transcript: object, first: object, wait: float = AGY_TRANSCRIPT_WAIT) -> list[str] | None:
-    """The tools the agy model called at steps from `first` on (the `tool_calls` of the
-    `PLANNER_RESPONSE` steps in its transcript), or None when no such step shows up in time."""
-    if not isinstance(transcript, str) or not transcript or not isinstance(first, int):
-        return None
-    deadline = time.monotonic() + wait
-    while True:
-        names: list[str] | None = None
-        for entry in _tail_entries(Path(transcript)):
-            step = entry.get("step_index")
-            if entry.get("type") != "PLANNER_RESPONSE" or not isinstance(step, int) or step < first:
-                continue
-            names = names or []
-            for call in entry.get("tool_calls") or []:
-                if not isinstance(call, dict):
-                    continue
-                arguments = call.get("args") if isinstance(call.get("args"), dict) else {}
-                # Eager MCP tools are called as mcp_<server>_<tool>; lazy ones through call_mcp_tool.
-                names.append(_json_text(arguments.get("ToolName")) or str(call.get("name") or ""))
-        if names is not None:
-            return names
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(0.05)
-
-
-def _json_text(value: object) -> str:
-    """agy's transcript gives argument values JSON-encoded ('"agy_start"')."""
-    if not isinstance(value, str):
-        return ""
-    try:
-        decoded = json.loads(value)
-    except ValueError:
-        return value
-    return decoded if isinstance(decoded, str) else value
-
-
-def _tail_entries(path: Path) -> list[dict]:
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            handle.seek(max(0, size - TRANSCRIPT_TAIL))
-            data = handle.read()
-    except OSError:
-        return []
-    lines = data.split(b"\n")
-    if size > TRANSCRIPT_TAIL:
-        lines = lines[1:]  # The first may be cut.
-    entries = []
-    for line in lines:
-        try:
-            value = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            entries.append(value)
-    return entries
-
-
 class HostPush:
     """The hooks of every host, for every kind; `api` is the kind whose command runs them."""
 
@@ -192,8 +73,6 @@ class HostPush:
         self.kinds = families.apis(api)
         self.prefix = api.ENV_PREFIX
         tools = "|".join(re.escape(kind.TOOL_PREFIX) for kind in self.kinds)
-        self.neutral_tool = re.compile(rf"(?:^|_)({tools})_(?:{'|'.join(NEUTRAL_OPERATIONS)})$")
-        self.agy_neutral_tool = re.compile(rf"(?:^|_)({tools})_(?:{'|'.join(AGY_NEUTRAL)})$")
         self.start_tool = re.compile(rf"(?:^|_)({tools})_start$")
         self.job_in_text = re.compile(r"\b(?:" + "|".join(re.escape(kind.Job.PREFIX) for kind in self.kinds) + r")[0-9a-f]{8}\b")
 
@@ -374,49 +253,10 @@ class HostPush:
         if event == "PostToolUse":
             tool = str(payload.get("tool_name") or "")
             self._adopt_from_response(parent, tool, payload.get("tool_response"), "claude")
-            if self.neutral_tool.search(tool) and self._claude_rests(parent, payload):
-                return {"continue": False, "stopReason": STOP_REASON}
         text = self._message(parent)
         if not text:
             return None
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
-
-    def _claude_rests(self, parent: str, payload: dict) -> bool:
-        """Whether this call ends the turn: its reply made only start, send and answer calls, all
-        of them have succeeded, and a subagent of the parent is at work."""
-        if not claude_neutral():
-            return False
-        call_id = payload.get("tool_use_id")
-        roots = self.roots()
-        if not isinstance(call_id, str) or marks.call_ok(roots, call_id) is not True:
-            return False
-        calls = reply_tool_calls(payload.get("transcript_path"), call_id)
-        if not calls or call_id not in (cid for cid, _ in calls):
-            return False
-        if not all(self.neutral_tool.search(name) for _, name in calls):
-            return False
-        if not all(marks.call_ok(roots, cid) is True for cid, _ in calls):
-            return False  # One is still running (its own hook decides) or failed (the model must see it).
-        if not self.family(parent).members():
-            return False
-        marks.note_rest(roots, parent, call_id)
-        return True
-
-    def claude_listen_after(self, payload: dict) -> str:
-        """The background hook of a start, send or answer call: once the call has ended the turn,
-        it is the listener (no Stop hook runs then). A returned text wakes the agent."""
-        parent = payload.get("session_id")
-        call_id = payload.get("tool_use_id")
-        if not isinstance(parent, str) or not parent or payload.get("agent_id") or not isinstance(call_id, str):
-            return ""
-        if not claude_neutral():
-            return ""
-        deadline = time.monotonic() + float(os.environ.get("SUBAGENTS_REST_WAIT") or REST_WAIT)
-        while not marks.rested(self.roots(), parent, call_id):
-            if time.monotonic() >= deadline:
-                return ""  # The reply goes on; its Stop hook listens when it ends.
-            time.sleep(0.1)
-        return self._stop(parent, payload, sequential=False)
 
     def claude_stop(self, payload: dict) -> str:
         """The parent ended its turn: listen in its place. A returned text wakes it (exit status 2)."""
@@ -443,7 +283,9 @@ class HostPush:
                 return None
             return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
         if event == "Stop":
-            # Codex cannot wake an idle agent later: hold the turn open while a subagent works.
+            # No hook of Codex can wake an idle agent later: hold the turn open while a subagent works.
+            # (A `turn/start` through Codex's app-server daemon could, but not for a TUI that runs its
+            # own app-server, as one started by `mcodex` does: see docs/codex-subagent.md.)
             # Whether Codex runs a Stop's hooks in parallel is not documented; its payload names the turn.
             text = self._stop(parent, payload, sequential="turn_id" in payload)
             if text:
@@ -470,8 +312,6 @@ class HostPush:
                 text += ("\n" + note) if note else ""
             # No `metadata` on the step: agy 1.5.22 drops a step that has one.
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
-        if event == "PostInvocation":
-            return {"terminationBehavior": "terminate"} if self._agy_rests(parent, payload) else {}
         if event == "Stop":
             roots = self.roots()
             marks.note_stopped(roots, parent)  # Idle from here, unless this hook continues it.
@@ -524,8 +364,6 @@ class HostPush:
         # Eager MCP tools are called as mcp_<server>_<tool>; lazy ones through call_mcp_tool.
         tool = str(arguments.get("ToolName") or call.get("name") or "")
         failed = bool(payload.get("error"))
-        # Every call, of any tool: PostInvocation must know what else the model did in the step.
-        marks.note_step(self.roots(), parent, payload.get("stepIdx"), bool(self.neutral_tool.search(tool)), not failed)
         match = self.start_tool.search(tool)
         if match:
             # Also a call that failed: it may have created its job before failing.
@@ -541,45 +379,16 @@ class HostPush:
             self._adopt(self.kind_of(match.group(1)), parent, result, name, "agy", remember=not failed,
                         wait=float(os.environ.get(f"{self.prefix}_ADOPT_WAIT", "4")))
 
-    def _agy_rests(self, parent: str, payload: dict) -> bool:
-        """Whether the model call that just ran made only start, send, answer (and wait) calls, none
-        of which failed, so that calling the model again for their receipts can be skipped.
-
-        The calls of the step are read from agy's transcript: under `--bells` they are still running
-        in the background when this hook runs, and their `PostToolUse` comes only when they end. A
-        doorbell that fails is answered at once, and its answer wakes the parent anyway. Without a
-        transcript, the calls `PostToolUse` noted (plugins before 0.8, which ran them in front).
-        """
-        first = payload.get("initialNumSteps")
-        if not neutral_enabled() or not isinstance(first, int):
-            return False
-        roots = self.roots()
-        tools = agy_step_tools(payload.get("transcriptPath"), first)
-        if tools is not None:
-            if not tools or not all(self.agy_neutral_tool.search(tool) for tool in tools):
-                return False
-        else:
-            calls = marks.steps_from(roots, parent, first)
-            if not calls or not all(call.get("neutral") and call.get("ok") for call in calls):
-                return False
-        failed = marks.failed_at(roots, parent)
-        if failed and failed >= marks.invocation_at(roots, parent):
-            return False  # The server answered one of them with an error.
-        return bool(self.family(parent).members()) or doorbells.capable(roots, parent)
-
     # -- entry point ---------------------------------------------------------------------------
 
     def main(self, host: str, event: str) -> int:
         neutral: dict | None = ({"decision": "stop"} if event == "Stop" else {}) if host == "agy" else None
         try:
             payload = json.loads(sys.stdin.read() or "null")
-            if host == "claude" and event in ("Stop", "PostToolUseListener"):
-                if not isinstance(payload, dict):
-                    text = ""
-                elif event == "Stop":
-                    text = self.claude_stop(payload)
-                else:
-                    text = self.claude_listen_after(payload)
+            if host == "claude" and event == "PostToolUseListener":
+                return 0  # The listener of a turn the hooks ended (plugins before 0.9): none is ended now.
+            if host == "claude" and event == "Stop":
+                text = self.claude_stop(payload) if isinstance(payload, dict) else ""
                 if text:
                     # Status 2 with the message on stderr: wakes the agent (the hook runs in the
                     # background), or blocks the stop.
